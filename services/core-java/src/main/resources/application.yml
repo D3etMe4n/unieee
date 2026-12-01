@@ -163,3 +163,11 @@ unieee:
       provider: ${UNIEEE_ANTI_BOT_PROVIDER:none}
       turnstile-header: ${UNIEEE_ANTI_BOT_TURNSTILE_HEADER:X-Turnstile-Token}
       pow-header: ${UNIEEE_ANTI_BOT_POW_HEADER:X-PoW-Solution}
+  cors:
+    enabled: ${UNIEEE_CORS_ENABLED:true}
+    allowed-origins: ${UNIEEE_CORS_ALLOWED_ORIGINS:https://localhost:8443,http://localhost:8080,http://localhost:5173}
+    allowed-methods: ${UNIEEE_CORS_ALLOWED_METHODS:GET,POST,PUT,PATCH,DELETE,OPTIONS}
+    allowed-headers: ${UNIEEE_CORS_ALLOWED_HEADERS:Authorization,Content-Type,Accept,Idempotency-Key,Last-Event-ID,Cache-Control,X-Turnstile-Token,X-PoW-Solution,X-Requested-With}
+    exposed-headers: ${UNIEEE_CORS_EXPOSED_HEADERS:X-RateLimit-Limit,X-RateLimit-Remaining,Retry-After,X-Cache-Status,Location}
+    allow-credentials: ${UNIEEE_CORS_ALLOW_CREDENTIALS:false}
+    max-age: ${UNIEEE_CORS_MAX_AGE:3600s}
