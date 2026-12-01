@@ -7,7 +7,7 @@
 Chào mừng bạn đến với bộ tài liệu dành cho người đọc, kỹ sư vận hành và cộng tác viên của **unieee** — hệ thống quản lý đào tạo và đăng ký tín chỉ đại học áp dụng kiến trúc lai **Hybrid CQRS + Event Sourcing & Modular Monolith**.
 
 > [!NOTE]
-> Thư mục `guides/` chứa bộ tài liệu công khai hướng dẫn cài đặt, vận hành, kiến trúc, API, giám sát Prometheus/Grafana, rate limiting/anti-bot và kiểm thử cho người xem repository. Nội dung phản ánh **bản phát hành `1.1.0`** (`core-java` `1.1.0`, `rust-enrollment` `1.1.0`), bao gồm Token Bucket rate limiting ở từng service, benchmark HTTP nội bộ `unieee_app`, hệ thống monitoring và bộ kiểm thử E2E/k6.
+> Thư mục `guides/` chứa bộ tài liệu công khai hướng dẫn cài đặt, vận hành, kiến trúc, API, giám sát Prometheus/Grafana, rate limiting/anti-bot và kiểm thử cho người xem repository. Nội dung phản ánh **bản phát hành `1.2.0`** (`core-java` `1.2.0`, `rust-enrollment` `1.2.0`), bao gồm cấu hình CORS trên cả Warm Path và Hot Path, Token Bucket rate limiting ở từng service, benchmark HTTP nội bộ `unieee_app`, hệ thống monitoring và bộ kiểm thử E2E/k6.
 
 ---
 

@@ -1,7 +1,9 @@
+pub mod cors;
 pub mod dto;
 pub mod error;
 pub mod handlers;
 
+use crate::http::cors::CorsConfig;
 use crate::metrics::{http_metrics_middleware, metrics_handler};
 use axum::middleware;
 use axum::routing::{get, post};
@@ -13,8 +15,12 @@ use handlers::{
 };
 
 pub fn build_router(state: AppState) -> Router {
+    build_router_with_cors(state, &CorsConfig::default())
+}
+
+pub fn build_router_with_cors(state: AppState, cors: &CorsConfig) -> Router {
     let _ = crate::metrics::init_prometheus_recorder();
-    Router::new()
+    let router = Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route("/metrics", get(metrics_handler))
@@ -31,5 +37,14 @@ pub fn build_router(state: AppState) -> Router {
         .fallback(fallback_not_found)
         .method_not_allowed_fallback(fallback_method_not_allowed)
         .layer(middleware::from_fn(http_metrics_middleware))
-        .with_state(state)
+        .with_state(state);
+
+    match cors.build_layer() {
+        Ok(Some(layer)) => router.layer(layer),
+        Ok(None) => router,
+        Err(err) => {
+            tracing::error!(key = err.key, reason = %err.reason, "invalid CORS configuration; skipping CORS layer");
+            router
+        }
+    }
 }
