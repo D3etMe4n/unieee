@@ -2,7 +2,7 @@
 
 **Language:** **English** | [Tiếng Việt](../vi/architecture.md) | [Documentation Hub](../README.md)
 
-**unieee** combines a **Spring Boot 4.1.3 Modular Monolith** (Warm/Cold Path running 24/7, **`1.1.0`**) with a **Rust Hot Path** (**`1.1.0`**, toggled on cyclically during peak registration windows), unified around **PostgreSQL 17** as the single Source of Truth and **Redis 7.4 HA** strictly as a Read Cache & SSE Pub/Sub backbone.
+**unieee** combines a **Spring Boot 4.1.3 Modular Monolith** (Warm/Cold Path running 24/7, **`1.2.0`**) with a **Rust Hot Path** (**`1.2.0`**, toggled on cyclically during peak registration windows), unified around **PostgreSQL 17** as the single Source of Truth and **Redis 7.4 HA** strictly as a Read Cache & SSE Pub/Sub backbone.
 
 ---
 

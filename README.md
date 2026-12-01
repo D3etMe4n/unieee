@@ -14,13 +14,13 @@
 
 ## Architecture Overview
 
-- **Warm / Cold Path — Spring Boot 4.1.3 Modular Monolith (`services/core-java/` `v1.1.0`):**
+- **Warm / Cold Path — Spring Boot 4.1.3 Modular Monolith (`services/core-java/` `v1.2.0`):**
   - 4 Bounded Contexts (`catalog`, `account`, `registration`, `ai_advisor`) over shared kernel `common` with schema-per-context PostgreSQL isolation (`V001`–`V005`).
-  - Handles academic setup, wish surveys, multi-university policy engine, Keycloak provisioning, admin overrides (blocked when `REGISTRATION_OPEN`), Redis read-through caching, Hot Delta Sync, and the read-only Spring AI schedule advisor.
-- **Hot Path — Rust Cluster (`services/rust-enrollment/` `v1.1.0`):**
-  - `enrollment-engine`: Lock-free in-memory seat slots (`#[repr(align(64))]`) & 20-week Bitmask schedule checks, local JWT verification, per-student Token Bucket rate limiting, Kafka command publishing, and Active–Standby failover with disk snapshot + Kafka replay.
+  - Handles academic setup, wish surveys, multi-university policy engine, Keycloak provisioning, admin overrides (blocked when `REGISTRATION_OPEN`), Redis read-through caching, Hot Delta Sync, configurable CORS (`/api/**`), and the read-only Spring AI schedule advisor.
+- **Hot Path — Rust Cluster (`services/rust-enrollment/` `v1.2.0`):**
+  - `enrollment-engine`: Lock-free in-memory seat slots (`#[repr(align(64))]`) & 20-week Bitmask schedule checks, local JWT verification, per-student Token Bucket rate limiting, configurable CORS, Kafka command publishing, and Active–Standby failover with disk snapshot + Kafka replay.
   - `enrollment-writer`: Conflict-free Kafka micro-batch commits to PostgreSQL via PgBouncer (`UNNEST` + `CHECK`), durable outcomes (`unieee.enrollment.outcomes`), and Redis cache/Pub/Sub updates.
-  - `sse-gateway`: Real-time SSE fan-out for live seat counts (`/api/v1/sse/sections`) and personal outcomes (`/api/v1/sse/me`).
+  - `sse-gateway`: Real-time SSE fan-out for live seat counts (`/api/v1/sse/sections`) and personal outcomes (`/api/v1/sse/me`), with configurable CORS.
 - **Data, Edge & Ops (`infra/`, `scripts/`):**
   - PostgreSQL 17 (source of truth), Apache Kafka 3.9 (KRaft), Redis 7.4 HA (read cache & Pub/Sub), Keycloak 26.1 (OIDC/JWT), Nginx 1.27 (TLS, caching, Active–Standby failover), and optional Prometheus + Grafana, orchestrated via [`scripts/unieee.sh`](./scripts/unieee.sh) (Podman/Docker Compose, no Kubernetes).
 
@@ -105,8 +105,8 @@ For full `curl` walkthroughs, AI Advisor setup, and Active–Standby failover dr
 unieee/
 ├── guides/                  # Bilingual public documentation (EN & VI)
 ├── services/
-│   ├── core-java/           # Spring Boot 4.1.3 Modular Monolith v1.1.0
-│   └── rust-enrollment/     # Rust Cargo Workspace v1.1.0 (crates/ + services/)
+│   ├── core-java/           # Spring Boot 4.1.3 Modular Monolith v1.2.0
+│   └── rust-enrollment/     # Rust Cargo Workspace v1.2.0 (crates/ + services/)
 ├── infra/                   # Compose stacks, Nginx, Keycloak, PgBouncer, Redis HA, monitoring
 ├── scripts/                 # unieee.sh lifecycle CLI and helpers
 └── tests/

@@ -7,7 +7,7 @@
 Welcome to the public reader documentation for **unieee** — a university academic management and course credit registration platform built on a **Hybrid CQRS + Event Sourcing & Modular Monolith** architecture.
 
 > [!NOTE]
-> This directory (`guides/`) contains public-facing architecture, setup, operations, API, observability, security/rate-limiting, and testing guides for repository visitors, operators, and contributors. It reflects **release `1.1.0`** (`core-java` `1.1.0`, `rust-enrollment` `1.1.0`), including per-service Token Bucket rate limiting, internal `unieee_app` HTTP benchmarks, Prometheus + Grafana monitoring, and the automated 7-scenario E2E regression suite.
+> This directory (`guides/`) contains public-facing architecture, setup, operations, API, observability, security/rate-limiting, and testing guides for repository visitors, operators, and contributors. It reflects **release `1.2.0`** (`core-java` `1.2.0`, `rust-enrollment` `1.2.0`), including configurable CORS across Warm and Hot Paths, per-service Token Bucket rate limiting, internal `unieee_app` HTTP benchmarks, Prometheus + Grafana monitoring, and the automated 7-scenario E2E regression suite.
 
 ---
 

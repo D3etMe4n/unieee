@@ -60,6 +60,19 @@ Useful lifecycle commands:
 
 For full **registration-season lifecycle commands** (`prepare-registration`, `open-registration`, `close-registration`) and monitoring dashboards, see [Registration-Season Usage, Operations & Failover Guide](./operations-and-hotpath.md). For **Let's Encrypt** (`--tls-mode letsencrypt`) and **Cloudflare Tunnel** (`--tls-mode cloudflared`), see the [Root README](../../README.md). For running the **7-scenario E2E suite** (`./tests/e2e/run-e2e.sh`) and **k6 benchmarks** (`./tests/load/run-benchmarks.sh`), see [Project Roadmap & Testing](./roadmap-and-testing.md).
 
+### Configuring CORS Origins & Headers
+
+Compose files wire shared CORS defaults from `.env` into `core-java` (`UNIEEE_CORS_*`) and into the Rust Hot Path services `enrollment-engine` & `sse-gateway` (`CORS_*`). For standalone service runs or custom headers/methods, you can override individual settings:
+
+| Scope | Environment Variables | Default |
+| :--- | :--- | :--- |
+| **Shared `.env` / Compose** | `UNIEEE_CORS_ENABLED`, `UNIEEE_CORS_ALLOWED_ORIGINS`, `UNIEEE_CORS_ALLOW_CREDENTIALS`, `UNIEEE_CORS_MAX_AGE_SECS` | `true`, `https://localhost:8443,http://localhost:8080,http://localhost:5173`, `false`, `3600` |
+| **`core-java` overrides** | `UNIEEE_CORS_ALLOWED_METHODS`, `UNIEEE_CORS_ALLOWED_HEADERS`, `UNIEEE_CORS_EXPOSED_HEADERS`, `UNIEEE_CORS_MAX_AGE` | See [REST API Reference](./api-reference.md#cors-policy-warm--hot-paths) (`max-age`: `3600s`) |
+| **`enrollment-engine` & `sse-gateway` overrides** | `CORS_ENABLED`, `CORS_ALLOWED_ORIGINS`, `CORS_ALLOWED_METHODS`, `CORS_ALLOWED_HEADERS`, `CORS_EXPOSED_HEADERS`, `CORS_ALLOW_CREDENTIALS`, `CORS_MAX_AGE_SECS` | See [REST API Reference](./api-reference.md#cors-policy-warm--hot-paths) (`max-age`: `3600`) |
+
+> [!IMPORTANT]
+> **Production Hardening:** Replace the local `localhost` origins in `UNIEEE_CORS_ALLOWED_ORIGINS` with your actual frontend origins (and keep `UNIEEE_CORS_ALLOW_CREDENTIALS=false` unless cookie-based cross-origin flows are explicitly required; combining `allowCredentials=true` with `*` fails startup fast).
+
 ---
 
 ## 3. Authentication Walkthrough & Smoke Test

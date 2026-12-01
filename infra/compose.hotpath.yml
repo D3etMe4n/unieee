@@ -96,6 +96,10 @@ services:
       SNAPSHOT_DIR: /var/lib/unieee/snapshots
       REPLAY_BATCH_SIZE: ${REPLAY_BATCH_SIZE:-5000}
       REPLAY_THROTTLE_MS: ${REPLAY_THROTTLE_MS:-30}
+      CORS_ENABLED: ${UNIEEE_CORS_ENABLED:-true}
+      CORS_ALLOWED_ORIGINS: ${UNIEEE_CORS_ALLOWED_ORIGINS:-https://localhost:8443,http://localhost:8080,http://localhost:5173}
+      CORS_ALLOW_CREDENTIALS: ${UNIEEE_CORS_ALLOW_CREDENTIALS:-false}
+      CORS_MAX_AGE_SECS: ${UNIEEE_CORS_MAX_AGE_SECS:-3600}
     volumes:
       - enrollment_active_snapshots:/var/lib/unieee/snapshots
     networks:
@@ -149,6 +153,10 @@ services:
       SNAPSHOT_DIR: /var/lib/unieee/snapshots
       REPLAY_BATCH_SIZE: ${REPLAY_BATCH_SIZE:-5000}
       REPLAY_THROTTLE_MS: ${REPLAY_THROTTLE_MS:-30}
+      CORS_ENABLED: ${UNIEEE_CORS_ENABLED:-true}
+      CORS_ALLOWED_ORIGINS: ${UNIEEE_CORS_ALLOWED_ORIGINS:-https://localhost:8443,http://localhost:8080,http://localhost:5173}
+      CORS_ALLOW_CREDENTIALS: ${UNIEEE_CORS_ALLOW_CREDENTIALS:-false}
+      CORS_MAX_AGE_SECS: ${UNIEEE_CORS_MAX_AGE_SECS:-3600}
     volumes:
       - enrollment_standby_snapshots:/var/lib/unieee/snapshots
     networks:
@@ -232,6 +240,10 @@ services:
       SSE_MAX_CONN_AGE_MIN_SECS: ${SSE_MAX_CONN_AGE_MIN_SECS:-2700}
       SSE_MAX_CONN_AGE_MAX_SECS: ${SSE_MAX_CONN_AGE_MAX_SECS:-3300}
       SSE_MAX_CONNECTIONS: ${SSE_MAX_CONNECTIONS:-50000}
+      CORS_ENABLED: ${UNIEEE_CORS_ENABLED:-true}
+      CORS_ALLOWED_ORIGINS: ${UNIEEE_CORS_ALLOWED_ORIGINS:-https://localhost:8443,http://localhost:8080,http://localhost:5173}
+      CORS_ALLOW_CREDENTIALS: ${UNIEEE_CORS_ALLOW_CREDENTIALS:-false}
+      CORS_MAX_AGE_SECS: ${UNIEEE_CORS_MAX_AGE_SECS:-3600}
     networks:
       - app
       - data

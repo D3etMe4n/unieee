@@ -1,7 +1,7 @@
 mod common;
 
 use axum::body::Body;
-use axum::http::{header, Request, StatusCode};
+use axum::http::{header, Method, Request, StatusCode};
 use chrono::Utc;
 use common::{
     make_dataset, make_section, make_student, MockCommandPublisher, MockJwksFetcher,
@@ -26,11 +26,12 @@ use enrollment_engine::core::{
     EngineReadiness, EnrollmentEngine, NodeRole, OidcJwtVerifier, OidcVerifierConfig,
     RevertDedupStore, SeatTentativeCoalescerHandle, TentativeSeatSink,
 };
-use enrollment_engine::http::build_router;
+use enrollment_engine::http::cors::CorsConfig;
 use enrollment_engine::http::dto::{
     EnrollmentAcceptedResponse, EnrollmentStatusResponse, ProblemDetail, APPLICATION_PROBLEM_JSON,
 };
 use enrollment_engine::http::handlers::AppState;
+use enrollment_engine::http::{build_router, build_router_with_cors};
 use http_body_util::BodyExt;
 use rust_decimal::Decimal;
 use std::collections::HashMap;
@@ -2856,4 +2857,257 @@ async fn rate_limiter_isolates_students_on_shared_ip_enforces_429_and_supports_d
     let sw_handle = spawn_rate_limit_sweeper(limiter, std::time::Duration::from_secs(1), sd_rx);
     let _ = sd_tx.send(true);
     let _ = tokio::time::timeout(std::time::Duration::from_millis(200), sw_handle).await;
+}
+
+#[tokio::test]
+async fn http_cors_handles_preflight_actual_errors_disabled_mode_and_config_validation() {
+    let now = Utc::now();
+    let term_id = TermId::new_v4();
+    let c1 = CourseId::new_v4();
+    let s1_id = StudentId::new_v4();
+    let sec1 = make_section(term_id, 951, c1, "CS951", 3, 20, 0, 1, 1, 2);
+    let dataset = make_dataset(
+        term_id,
+        vec![sec1],
+        Vec::new(),
+        vec![make_student(
+            s1_id,
+            "SV951",
+            Some("sub-cors1"),
+            "K24",
+            "CSE",
+        )],
+        now,
+    );
+
+    let keypair = RsaTestKeypair::generate("cors-k1");
+    let verifier = Arc::new(OidcJwtVerifier::new(
+        Arc::new(MockJwksFetcher::with_ok(
+            serde_json::json!({ "keys": [keypair.jwk_json] }).to_string(),
+        )),
+        OidcVerifierConfig {
+            issuers: vec!["https://idp.test".to_owned()],
+            audience: Some("unieee-web".to_owned()),
+            cache_ttl_secs: 30,
+            max_cached_tokens_per_shard: 64,
+        },
+    ));
+    let (engine, _, _) = common::make_ready_engine(dataset, NodeRole::Active);
+    let app = build_router_with_cors(
+        AppState {
+            engine: Arc::clone(&engine),
+            verifier: Arc::clone(&verifier),
+            rate_limiter: Arc::new(EngineRateLimiter::default()),
+            internal_ops_token: None,
+        },
+        &CorsConfig::default(),
+    );
+
+    // 1. Preflight OPTIONS from allowed origin succeeds without JWT
+    let preflight_ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::OPTIONS)
+                .uri("/api/v1/enrollments/register")
+                .header(header::ORIGIN, "http://localhost:5173")
+                .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+                .header(
+                    header::ACCESS_CONTROL_REQUEST_HEADERS,
+                    "Authorization, Content-Type, Idempotency-Key",
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(preflight_ok.status(), StatusCode::OK);
+    assert_eq!(
+        preflight_ok
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .and_then(|v| v.to_str().ok()),
+        Some("http://localhost:5173")
+    );
+    let allow_methods = preflight_ok
+        .headers()
+        .get(header::ACCESS_CONTROL_ALLOW_METHODS)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(allow_methods.contains("POST"));
+    let allow_headers = preflight_ok
+        .headers()
+        .get(header::ACCESS_CONTROL_ALLOW_HEADERS)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    assert!(allow_headers.contains("authorization"));
+    assert!(allow_headers.contains("content-type"));
+    assert!(allow_headers.contains("idempotency-key"));
+    assert_eq!(
+        preflight_ok
+            .headers()
+            .get(header::ACCESS_CONTROL_MAX_AGE)
+            .and_then(|v| v.to_str().ok()),
+        Some("3600")
+    );
+
+    // 2. Preflight OPTIONS from disallowed origin does not emit Access-Control-Allow-Origin
+    let preflight_denied = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::OPTIONS)
+                .uri("/api/v1/enrollments/register")
+                .header(header::ORIGIN, "https://evil.example")
+                .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(!preflight_denied
+        .headers()
+        .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
+
+    // 3. Actual 200 OK and 401 responses from allowed origin include Access-Control-Allow-Origin & Vary
+    let tok_s1 = keypair.sign_jwt(
+        "sub-cors1",
+        "https://idp.test",
+        "unieee-web",
+        now.timestamp() + 300,
+        &["STUDENT"],
+        Some(s1_id),
+    );
+    let actual_ok = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/api/v1/enrollments/seats?termId={term_id}"))
+                .header(header::ORIGIN, "https://localhost:8443")
+                .header(header::AUTHORIZATION, format!("Bearer {tok_s1}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(actual_ok.status(), StatusCode::OK);
+    assert_eq!(
+        actual_ok
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .and_then(|v| v.to_str().ok()),
+        Some("https://localhost:8443")
+    );
+    let vary = actual_ok
+        .headers()
+        .get(header::VARY)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    assert!(vary.contains("origin"));
+
+    let actual_401 = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/api/v1/enrollments/seats?termId={term_id}"))
+                .header(header::ORIGIN, "https://localhost:8443")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(actual_401.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        actual_401
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .and_then(|v| v.to_str().ok()),
+        Some("https://localhost:8443")
+    );
+
+    // 4. Disabled CORS omits Access-Control-Allow-Origin
+    let disabled_app = build_router_with_cors(
+        AppState {
+            engine,
+            verifier,
+            rate_limiter: Arc::new(EngineRateLimiter::default()),
+            internal_ops_token: None,
+        },
+        &CorsConfig {
+            enabled: false,
+            ..CorsConfig::default()
+        },
+    );
+    let disabled_resp = disabled_app
+        .oneshot(
+            Request::get(format!("/api/v1/enrollments/seats?termId={term_id}"))
+                .header(header::ORIGIN, "https://localhost:8443")
+                .header(header::AUTHORIZATION, format!("Bearer {tok_s1}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(disabled_resp.status(), StatusCode::OK);
+    assert!(!disabled_resp
+        .headers()
+        .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
+
+    // 5. EngineConfig CORS parsing and fail-fast validation
+    let mut env = HashMap::new();
+    env.insert(
+        "DATABASE_URL",
+        "postgres://u:p@pgbouncer:6432/unieee".to_owned(),
+    );
+    env.insert("OIDC_JWKS_URI", "http://keycloak:8080/certs".to_owned());
+    env.insert("CORS_ENABLED", "true".to_owned());
+    env.insert(
+        "CORS_ALLOWED_ORIGINS",
+        "https://portal.edu.vn, http://localhost:5173".to_owned(),
+    );
+    env.insert("CORS_ALLOWED_METHODS", "GET, POST, OPTIONS".to_owned());
+    env.insert(
+        "CORS_ALLOWED_HEADERS",
+        "Authorization, Content-Type".to_owned(),
+    );
+    env.insert("CORS_EXPOSED_HEADERS", "X-RateLimit-Limit".to_owned());
+    env.insert("CORS_ALLOW_CREDENTIALS", "false".to_owned());
+    env.insert("CORS_MAX_AGE_SECS", "1800".to_owned());
+    let cfg = EngineConfig::from_lookup(|k| env.get(k).cloned()).unwrap();
+    assert_eq!(
+        cfg.to_cors_config().allowed_origins,
+        vec!["https://portal.edu.vn", "http://localhost:5173"]
+    );
+    assert_eq!(cfg.to_cors_config().max_age_secs, 1800);
+
+    let mut bad_creds = env.clone();
+    bad_creds.insert("CORS_ALLOWED_ORIGINS", "*".to_owned());
+    bad_creds.insert("CORS_ALLOW_CREDENTIALS", "true".to_owned());
+    assert!(matches!(
+        EngineConfig::from_lookup(|k| bad_creds.get(k).cloned()),
+        Err(ConfigError::InvalidValue {
+            key: "CORS_ALLOWED_ORIGINS",
+            ..
+        })
+    ));
+
+    let mut bad_origin = env.clone();
+    bad_origin.insert("CORS_ALLOWED_ORIGINS", "ftp://portal.edu.vn".to_owned());
+    assert!(matches!(
+        EngineConfig::from_lookup(|k| bad_origin.get(k).cloned()),
+        Err(ConfigError::InvalidValue {
+            key: "CORS_ALLOWED_ORIGINS",
+            ..
+        })
+    ));
+
+    let mut bad_max_age = env;
+    bad_max_age.insert("CORS_MAX_AGE_SECS", "86401".to_owned());
+    assert!(matches!(
+        EngineConfig::from_lookup(|k| bad_max_age.get(k).cloned()),
+        Err(ConfigError::InvalidValue {
+            key: "CORS_MAX_AGE_SECS",
+            ..
+        })
+    ));
 }

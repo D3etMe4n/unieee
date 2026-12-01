@@ -1,7 +1,7 @@
 mod common;
 
 use axum::body::Body;
-use axum::http::{header, Request, StatusCode};
+use axum::http::{header, Method, Request, StatusCode};
 use axum::routing::get;
 use axum::Router;
 use chrono::Utc;
@@ -18,8 +18,9 @@ use sse_gateway::core::{
     spawn_rate_limit_sweeper, AuthError, JwksFetcher, OidcJwtVerifier, OidcVerifierConfig, SseHub,
     SseHubConfig, SseRateLimitConfig, SseRateLimiter, SseReadiness,
 };
-use sse_gateway::http::build_router;
+use sse_gateway::http::cors::CorsConfig;
 use sse_gateway::http::handlers::SseAppState;
+use sse_gateway::http::{build_router, build_router_with_cors};
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -1333,4 +1334,230 @@ async fn sse_rate_limiter_throttles_rapid_reconnects_isolates_students_and_suppo
     let sw_handle = spawn_rate_limit_sweeper(limiter, Duration::from_secs(1), sw_rx);
     let _ = sw_tx.send(true);
     let _ = tokio::time::timeout(Duration::from_millis(200), sw_handle).await;
+}
+
+#[tokio::test]
+async fn sse_cors_handles_preflight_actual_errors_disabled_mode_and_config_validation() {
+    let now = Utc::now();
+    let term_id = TermId::new_v4();
+    let s1 = StudentId::new_v4();
+
+    let keypair = RsaTestKeypair::generate("sse-cors-k1");
+    let verifier = make_test_verifier(&keypair);
+    let hub = SseHub::new_direct(SseHubConfig::default());
+    hub.set_readiness(SseReadiness::Ready);
+
+    let (_sd_tx, sd_rx) = watch::channel(false);
+    let app = build_router_with_cors(
+        SseAppState {
+            hub: Arc::clone(&hub),
+            verifier: Arc::clone(&verifier),
+            rate_limiter: Arc::new(SseRateLimiter::default()),
+            shutdown_rx: sd_rx.clone(),
+        },
+        &CorsConfig::default(),
+    );
+
+    // 1. Preflight OPTIONS from allowed origin succeeds without JWT
+    let preflight_ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::OPTIONS)
+                .uri("/api/v1/sse/sections")
+                .header(header::ORIGIN, "http://localhost:5173")
+                .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+                .header(
+                    header::ACCESS_CONTROL_REQUEST_HEADERS,
+                    "Authorization, Last-Event-ID, Cache-Control",
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(preflight_ok.status(), StatusCode::OK);
+    assert_eq!(
+        preflight_ok
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .and_then(|v| v.to_str().ok()),
+        Some("http://localhost:5173")
+    );
+    let allow_methods = preflight_ok
+        .headers()
+        .get(header::ACCESS_CONTROL_ALLOW_METHODS)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(allow_methods.contains("GET"));
+    let allow_headers = preflight_ok
+        .headers()
+        .get(header::ACCESS_CONTROL_ALLOW_HEADERS)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    assert!(allow_headers.contains("authorization"));
+    assert!(allow_headers.contains("last-event-id"));
+    assert!(allow_headers.contains("cache-control"));
+    assert_eq!(
+        preflight_ok
+            .headers()
+            .get(header::ACCESS_CONTROL_MAX_AGE)
+            .and_then(|v| v.to_str().ok()),
+        Some("3600")
+    );
+
+    // 2. Disallowed origin does not receive Access-Control-Allow-Origin
+    let preflight_denied = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::OPTIONS)
+                .uri("/api/v1/sse/sections")
+                .header(header::ORIGIN, "https://evil.example")
+                .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(!preflight_denied
+        .headers()
+        .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
+
+    // 3. Unauthenticated 401 and authenticated 200 SSE responses include CORS + expose headers
+    let unauth_resp = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/api/v1/sse/sections?termId={term_id}"))
+                .header(header::ORIGIN, "http://localhost:8080")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        unauth_resp
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .and_then(|v| v.to_str().ok()),
+        Some("http://localhost:8080")
+    );
+
+    let tok_s1 = keypair.sign_jwt(
+        "sub-sse-cors-1",
+        "https://idp.test",
+        "unieee-web",
+        now.timestamp() + 300,
+        &["STUDENT"],
+        Some(s1),
+    );
+    let sse_ok = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/api/v1/sse/sections?termId={term_id}"))
+                .header(header::ORIGIN, "https://localhost:8443")
+                .header(header::AUTHORIZATION, format!("Bearer {tok_s1}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sse_ok.status(), StatusCode::OK);
+    assert_eq!(
+        sse_ok
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .and_then(|v| v.to_str().ok()),
+        Some("https://localhost:8443")
+    );
+    let exposed = sse_ok
+        .headers()
+        .get(header::ACCESS_CONTROL_EXPOSE_HEADERS)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    assert!(exposed.contains("x-sse-connection-id"));
+    assert!(exposed.contains("x-ratelimit-limit"));
+    drop(sse_ok);
+
+    // 4. Disabled CORS omits Access-Control-Allow-Origin
+    let disabled_app = build_router_with_cors(
+        SseAppState {
+            hub,
+            verifier,
+            rate_limiter: Arc::new(SseRateLimiter::default()),
+            shutdown_rx: sd_rx,
+        },
+        &CorsConfig {
+            enabled: false,
+            ..CorsConfig::default()
+        },
+    );
+    let disabled_resp = disabled_app
+        .oneshot(
+            Request::get(format!("/api/v1/sse/sections?termId={term_id}"))
+                .header(header::ORIGIN, "https://localhost:8443")
+                .header(header::AUTHORIZATION, format!("Bearer {tok_s1}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(disabled_resp.status(), StatusCode::OK);
+    assert!(!disabled_resp
+        .headers()
+        .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
+
+    // 5. SseConfig CORS parsing & fail-fast validation
+    let mut env = HashMap::new();
+    env.insert("OIDC_JWKS_URI", "http://keycloak:8080/certs".to_owned());
+    env.insert("CORS_ENABLED", "true".to_owned());
+    env.insert("CORS_ALLOWED_ORIGINS", "https://portal.edu.vn".to_owned());
+    env.insert("CORS_ALLOWED_METHODS", "GET, OPTIONS".to_owned());
+    env.insert(
+        "CORS_ALLOWED_HEADERS",
+        "Authorization, Last-Event-ID".to_owned(),
+    );
+    env.insert("CORS_EXPOSED_HEADERS", "X-SSE-Connection-Id".to_owned());
+    env.insert("CORS_ALLOW_CREDENTIALS", "false".to_owned());
+    env.insert("CORS_MAX_AGE_SECS", "900".to_owned());
+    let cfg = SseConfig::from_lookup(|k| env.get(k).cloned()).unwrap();
+    assert_eq!(
+        cfg.to_cors_config().allowed_origins,
+        vec!["https://portal.edu.vn"]
+    );
+    assert_eq!(cfg.to_cors_config().max_age_secs, 900);
+
+    let mut bad_creds = env.clone();
+    bad_creds.insert("CORS_ALLOWED_ORIGINS", "*".to_owned());
+    bad_creds.insert("CORS_ALLOW_CREDENTIALS", "true".to_owned());
+    assert!(matches!(
+        SseConfig::from_lookup(|k| bad_creds.get(k).cloned()),
+        Err(ConfigError::InvalidValue {
+            key: "CORS_ALLOWED_ORIGINS",
+            ..
+        })
+    ));
+
+    let mut bad_origin = env.clone();
+    bad_origin.insert("CORS_ALLOWED_ORIGINS", "https://portal.edu.vn/".to_owned());
+    assert!(matches!(
+        SseConfig::from_lookup(|k| bad_origin.get(k).cloned()),
+        Err(ConfigError::InvalidValue {
+            key: "CORS_ALLOWED_ORIGINS",
+            ..
+        })
+    ));
+
+    let mut bad_max_age = env;
+    bad_max_age.insert("CORS_MAX_AGE_SECS", "86401".to_owned());
+    assert!(matches!(
+        SseConfig::from_lookup(|k| bad_max_age.get(k).cloned()),
+        Err(ConfigError::InvalidValue {
+            key: "CORS_MAX_AGE_SECS",
+            ..
+        })
+    ));
 }

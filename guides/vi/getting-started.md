@@ -60,6 +60,19 @@ Các lệnh vận hành thường dùng:
 
 Để vận hành trọn vẹn **vòng đời mùa đăng ký** (`prepare-registration`, `open-registration`, `close-registration`) và dashboard giám sát, xem [Hướng dẫn Sử dụng, Vận hành Mùa Đăng ký & Failover](./operations-and-hotpath.md). Để cấu hình **Let's Encrypt** hoặc **Cloudflare Tunnel**, xem [README gốc](../../README.vi.md). Để chạy **bộ kiểm thử E2E 7 kịch bản** (`./tests/e2e/run-e2e.sh`) và **benchmark k6** (`./tests/load/run-benchmarks.sh`), xem [Lộ trình Dự án & Chiến lược Kiểm thử](./roadmap-and-testing.md).
 
+### Cấu hình CORS Origins & Headers
+
+Các tệp Compose tự động truyền biến CORS chung từ `.env` vào `core-java` (`UNIEEE_CORS_*`) và các service Rust Hot Path (`enrollment-engine`, `sse-gateway` qua `CORS_*`). Khi chạy từng service độc lập hoặc cần tinh chỉnh methods/headers, dùng các biến sau:
+
+| Phạm vi | Biến môi trường | Giá trị mặc định |
+| :--- | :--- | :--- |
+| **`.env` / Compose dùng chung** | `UNIEEE_CORS_ENABLED`, `UNIEEE_CORS_ALLOWED_ORIGINS`, `UNIEEE_CORS_ALLOW_CREDENTIALS`, `UNIEEE_CORS_MAX_AGE_SECS` | `true`, `https://localhost:8443,http://localhost:8080,http://localhost:5173`, `false`, `3600` |
+| **Tùy biến riêng `core-java`** | `UNIEEE_CORS_ALLOWED_METHODS`, `UNIEEE_CORS_ALLOWED_HEADERS`, `UNIEEE_CORS_EXPOSED_HEADERS`, `UNIEEE_CORS_MAX_AGE` | Xem [Tài liệu REST API](./api-reference.md#chính-sách-cors-warm-path--hot-path) (`max-age`: `3600s`) |
+| **Tùy biến riêng `enrollment-engine` & `sse-gateway`** | `CORS_ENABLED`, `CORS_ALLOWED_ORIGINS`, `CORS_ALLOWED_METHODS`, `CORS_ALLOWED_HEADERS`, `CORS_EXPOSED_HEADERS`, `CORS_ALLOW_CREDENTIALS`, `CORS_MAX_AGE_SECS` | Xem [Tài liệu REST API](./api-reference.md#chính-sách-cors-warm-path--hot-path) (`max-age`: `3600`) |
+
+> [!IMPORTANT]
+> **Bảo mật khi triển khai thật:** Hãy thay các origin `localhost` trong `UNIEEE_CORS_ALLOWED_ORIGINS` bằng domain frontend thực tế (và giữ `UNIEEE_CORS_ALLOW_CREDENTIALS=false` trừ khi thực sự cần cookie cross-origin; hệ thống sẽ từ chối khởi động nếu bật `allowCredentials=true` cùng wildcard `*`).
+
 ---
 
 ## 3. Xác thực, Smoke Test & Lấy Token Keycloak Mẫu

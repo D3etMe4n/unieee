@@ -8,7 +8,7 @@ use sse_gateway::adapters::jwks_http::ReqwestJwksFetcher;
 use sse_gateway::adapters::redis_io::{connect_redis_backend, spawn_pubsub_subscriber};
 use sse_gateway::config::SseConfig;
 use sse_gateway::core::{spawn_rate_limit_sweeper, OidcJwtVerifier, SseHub, SseRateLimiter};
-use sse_gateway::http::build_router;
+use sse_gateway::http::build_router_with_cors;
 use sse_gateway::http::handlers::SseAppState;
 use std::sync::Arc;
 use std::time::Duration;
@@ -58,12 +58,17 @@ async fn main() -> anyhow::Result<()> {
         shutdown_rx.clone(),
     );
 
-    let router = build_router(SseAppState {
-        hub: Arc::clone(&hub),
-        verifier,
-        rate_limiter,
-        shutdown_rx,
-    });
+    let cors_config = cfg.to_cors_config();
+    cors_config.build_layer().map_err(anyhow::Error::msg)?;
+    let router = build_router_with_cors(
+        SseAppState {
+            hub: Arc::clone(&hub),
+            verifier,
+            rate_limiter,
+            shutdown_rx,
+        },
+        &cors_config,
+    );
     let listener = tokio::net::TcpListener::bind(cfg.bind_addr)
         .await
         .context("failed binding HTTP listener")?;

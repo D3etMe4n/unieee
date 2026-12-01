@@ -14,13 +14,13 @@
 
 ## Kiến trúc Tổng quan
 
-- **Warm / Cold Path — Spring Boot 4.1.3 Modular Monolith (`services/core-java/` `v1.1.0`):**
+- **Warm / Cold Path — Spring Boot 4.1.3 Modular Monolith (`services/core-java/` `v1.2.0`):**
   - Tổ chức thành 4 Bounded Contexts (`catalog`, `account`, `registration`, `ai_advisor`) trên shared kernel `common` với cô lập schema PostgreSQL theo ngữ cảnh (`V001`–`V005`).
-  - Quản lý học vụ, khảo sát nguyện vọng, Policy Engine đa trường, cấp tài khoản Keycloak, admin override (khóa ghi khi `REGISTRATION_OPEN`), Redis read-through cache, Hot Delta Sync và Trợ lý AI xếp lịch chỉ đọc (Spring AI).
-- **Hot Path — Cụm dịch vụ Rust (`services/rust-enrollment/` `v1.1.0`):**
-  - `enrollment-engine`: Giữ slot sĩ số trên RAM (`#[repr(align(64))]`) và kiểm tra trùng lịch Bitmask 20 tuần `O(1)`, xác thực JWT cục bộ, rate limiting Token Bucket theo sinh viên, đẩy lệnh sang Kafka và Active–Standby failover với disk snapshot + Kafka replay.
+  - Quản lý học vụ, khảo sát nguyện vọng, Policy Engine đa trường, cấp tài khoản Keycloak, admin override (khóa ghi khi `REGISTRATION_OPEN`), Redis read-through cache, Hot Delta Sync, CORS cấu hình linh hoạt (`/api/**`) và Trợ lý AI xếp lịch chỉ đọc (Spring AI).
+- **Hot Path — Cụm dịch vụ Rust (`services/rust-enrollment/` `v1.2.0`):**
+  - `enrollment-engine`: Giữ slot sĩ số trên RAM (`#[repr(align(64))]`) và kiểm tra trùng lịch Bitmask 20 tuần `O(1)`, xác thực JWT cục bộ, rate limiting Token Bucket theo sinh viên, CORS cấu hình theo origin allowlist, đẩy lệnh sang Kafka và Active–Standby failover với disk snapshot + Kafka replay.
   - `enrollment-writer`: Gom micro-batch Kafka không xung đột ghi vào PostgreSQL qua PgBouncer (`UNNEST` + `CHECK`), ghi kết quả bền vững (`unieee.enrollment.outcomes`) và cập nhật Redis cache/Pub/Sub.
-  - `sse-gateway`: Phát trực tiếp (SSE fan-out) biến động sĩ số (`/api/v1/sse/sections`) và kết quả cá nhân (`/api/v1/sse/me`).
+  - `sse-gateway`: Phát trực tiếp (SSE fan-out) biến động sĩ số (`/api/v1/sse/sections`) và kết quả cá nhân (`/api/v1/sse/me`), hỗ trợ cấu hình CORS theo origin allowlist.
 - **Dữ liệu, Biên & Vận hành (`infra/`, `scripts/`):**
   - PostgreSQL 17 (Source of Truth), Apache Kafka 3.9 (KRaft), Redis 7.4 HA (Read Cache & Pub/Sub), Keycloak 26.1 (OIDC/JWT), Nginx 1.27 (TLS, caching, Active–Standby failover), tùy chọn Prometheus + Grafana, điều phối qua [`scripts/unieee.sh`](./scripts/unieee.sh) (Podman/Docker Compose, không dùng Kubernetes).
 
@@ -105,8 +105,8 @@ Xem hướng dẫn `curl` cho sinh viên, cấu hình LLM cho Trợ lý AI và k
 unieee/
 ├── guides/                  # Tài liệu công khai song ngữ (EN & VI)
 ├── services/
-│   ├── core-java/           # Spring Boot 4.1.3 Modular Monolith v1.1.0
-│   └── rust-enrollment/     # Rust Cargo Workspace v1.1.0 (crates/ + services/)
+│   ├── core-java/           # Spring Boot 4.1.3 Modular Monolith v1.2.0
+│   └── rust-enrollment/     # Rust Cargo Workspace v1.2.0 (crates/ + services/)
 ├── infra/                   # Compose stacks, Nginx, Keycloak, PgBouncer, Redis HA, monitoring
 ├── scripts/                 # CLI điều khiển vòng đời unieee.sh và helpers
 └── tests/

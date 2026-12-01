@@ -51,9 +51,23 @@ Toàn bộ HTTP API đi qua **Reverse Proxy** (`https://localhost:8443` ở ch�
 
 - **Rate Limiting theo Từng Service (`429 Too Many Requests`):** Mọi service tương tác người dùng (`core-java`, `enrollment-engine`, `sse-gateway`) đều đính kèm header `X-RateLimit-Limit` và `X-RateLimit-Remaining` khi bật rate limiting, và trả về **`429 Too Many Requests`** (`errorCode = "RATE_LIMIT_EXCEEDED"`, kèm `Retry-After`) khi vượt ngưỡng — xem [Hướng dẫn Rate Limiting & Tích hợp Anti-Bot](./rate-limiting-and-anti-bot.md).
 
+### Chính sách CORS (Warm Path & Hot Path)
+
+Cơ chế Cross-Origin Resource Sharing được áp dụng trực tiếp tại từng service hướng người dùng với cấu hình mặc định đồng bộ cùng allowlist của client `unieee-web` trong Keycloak ([realm-unieee.json](../../infra/keycloak/realm-unieee.json)):
+
+- **Phạm vi áp dụng:** Bật trên **`core-java`** (chỉ đường dẫn `/api/**` — loại trừ `/actuator/**`), **`enrollment-engine`** và **`sse-gateway`**. **`enrollment-writer`** chỉ nhận Kafka batch trong mạng nội bộ (`/healthz`, `/readyz`, `/metrics`) nên chủ động **không** bật CORS.
+- **Giá trị mặc định (`enabled = true`, `allowCredentials = false`, `maxAge = 3600s`):**
+  - **Allowed Origins:** `https://localhost:8443`, `http://localhost:8080`, `http://localhost:5173`.
+  - **Allowed Methods:** `GET, POST, PUT, PATCH, DELETE, OPTIONS` (`core-java`), `GET, POST, OPTIONS` (`enrollment-engine`), `GET, OPTIONS` (`sse-gateway`).
+  - **Allowed Headers:** `Authorization`, `Accept`, `Cache-Control`, `X-Turnstile-Token`, `X-PoW-Solution`, `X-Requested-With`, kèm `Content-Type`, `Idempotency-Key` (`core-java`, `enrollment-engine`) và `Last-Event-ID` (`core-java`, `sse-gateway`).
+  - **Exposed Headers:** `X-RateLimit-Limit`, `X-RateLimit-Remaining`, `Retry-After` trên cả 3 service, kèm `X-Cache-Status` (`core-java`, `enrollment-engine`), `Location` (`core-java`) và `X-SSE-Connection-Id` (`sse-gateway`).
+- **Bất biến Bảo mật & Thứ tự Filter:**
+  - Hệ thống **fail-fast ngay khi khởi động** nếu `allowCredentials = true` đi kèm wildcard `*` (trên Rust còn chặn thêm wildcard `*` trộn với giá trị tường minh, origin sai định dạng `http://`/`https://` hoặc có dấu `/` ở cuối, và `CORS_MAX_AGE_SECS > 86400`).
+  - Request preflight `OPTIONS` được xử lý trước lớp xác thực JWT và rate limit (không yêu cầu token và không tiêu tốn bucket). Các phản hồi lỗi `401`/`403`/`429` cho origin hợp lệ vẫn giữ `Access-Control-Allow-Origin` để frontend đọc được `ProblemDetail` chuẩn RFC 9457.
+
 ---
 
-## 2. Warm / Cold Path (`services/core-java` `1.1.0`)
+## 2. Warm / Cold Path (`services/core-java` `1.2.0`)
 
 ### Xác thực & Chẩn đoán (`common`)
 
