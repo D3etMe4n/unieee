@@ -19,7 +19,7 @@ use enrollment_engine::core::{
     EnrollmentEngine, EventStatusCacheReader, EventStatusFallbackStore, OidcJwtVerifier,
     SnapshotStore,
 };
-use enrollment_engine::http::build_router;
+use enrollment_engine::http::build_router_with_cors;
 use enrollment_engine::http::handlers::AppState;
 use std::sync::Arc;
 use std::time::Duration;
@@ -142,12 +142,17 @@ async fn main() -> anyhow::Result<()> {
 
     let shutdown_engine = Arc::clone(&engine);
     let drain_timeout = cfg.to_runtime_options().drain_timeout;
-    let router = build_router(AppState {
-        engine,
-        verifier,
-        rate_limiter,
-        internal_ops_token: cfg.internal_ops_token.clone(),
-    });
+    let cors_config = cfg.to_cors_config();
+    cors_config.build_layer().map_err(anyhow::Error::msg)?;
+    let router = build_router_with_cors(
+        AppState {
+            engine,
+            verifier,
+            rate_limiter,
+            internal_ops_token: cfg.internal_ops_token.clone(),
+        },
+        &cors_config,
+    );
     let listener = tokio::net::TcpListener::bind(cfg.bind_addr)
         .await
         .context("failed binding HTTP listener")?;

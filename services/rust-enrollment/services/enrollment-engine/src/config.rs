@@ -1,6 +1,7 @@
 use crate::core::{
     BootstrapOptions, EngineRateLimitConfig, EngineRuntimeOptions, NodeRole, OidcVerifierConfig,
 };
+use crate::http::cors::CorsConfig;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -56,6 +57,13 @@ pub struct EngineConfig {
     pub rate_limit_idle_ttl_secs: u64,
     pub rate_limit_max_entries: usize,
     pub rate_limit_sweep_interval_secs: u64,
+    pub cors_enabled: bool,
+    pub cors_allowed_origins: Vec<String>,
+    pub cors_allowed_methods: Vec<String>,
+    pub cors_allowed_headers: Vec<String>,
+    pub cors_exposed_headers: Vec<String>,
+    pub cors_allow_credentials: bool,
+    pub cors_max_age_secs: u64,
 }
 
 impl EngineConfig {
@@ -255,7 +263,42 @@ impl EngineConfig {
             1,
         )?;
 
-        Ok(Self {
+        let cors_defaults = CorsConfig::default();
+        let cors_enabled = parse_bool_or(
+            non_empty("CORS_ENABLED"),
+            "CORS_ENABLED",
+            cors_defaults.enabled,
+        )?;
+        let cors_allowed_origins = parse_csv_or(
+            non_empty("CORS_ALLOWED_ORIGINS"),
+            cors_defaults.allowed_origins,
+        );
+        let cors_allowed_methods = parse_csv_or(
+            non_empty("CORS_ALLOWED_METHODS"),
+            cors_defaults.allowed_methods,
+        );
+        let cors_allowed_headers = parse_csv_or(
+            non_empty("CORS_ALLOWED_HEADERS"),
+            cors_defaults.allowed_headers,
+        );
+        let cors_exposed_headers = parse_csv_or(
+            non_empty("CORS_EXPOSED_HEADERS"),
+            cors_defaults.exposed_headers,
+        );
+        let cors_allow_credentials = parse_bool_or(
+            non_empty("CORS_ALLOW_CREDENTIALS"),
+            "CORS_ALLOW_CREDENTIALS",
+            cors_defaults.allow_credentials,
+        )?;
+        let cors_max_age_secs = parse_u64_range(
+            non_empty("CORS_MAX_AGE_SECS"),
+            "CORS_MAX_AGE_SECS",
+            cors_defaults.max_age_secs,
+            0,
+            86_400,
+        )?;
+
+        let cfg = Self {
             bind_addr,
             node_role,
             rejoin_as_standby_on_recovery,
@@ -294,7 +337,21 @@ impl EngineConfig {
             rate_limit_idle_ttl_secs,
             rate_limit_max_entries,
             rate_limit_sweep_interval_secs,
-        })
+            cors_enabled,
+            cors_allowed_origins,
+            cors_allowed_methods,
+            cors_allowed_headers,
+            cors_exposed_headers,
+            cors_allow_credentials,
+            cors_max_age_secs,
+        };
+        if let Err(err) = cfg.to_cors_config().build_layer() {
+            return Err(ConfigError::InvalidValue {
+                key: err.key,
+                reason: err.reason,
+            });
+        }
+        Ok(cfg)
     }
 
     #[must_use]
@@ -347,6 +404,48 @@ impl EngineConfig {
             max_entries: self.rate_limit_max_entries,
         }
     }
+
+    #[must_use]
+    pub fn to_cors_config(&self) -> CorsConfig {
+        CorsConfig {
+            enabled: self.cors_enabled,
+            allowed_origins: self.cors_allowed_origins.clone(),
+            allowed_methods: self.cors_allowed_methods.clone(),
+            allowed_headers: self.cors_allowed_headers.clone(),
+            exposed_headers: self.cors_exposed_headers.clone(),
+            allow_credentials: self.cors_allow_credentials,
+            max_age_secs: self.cors_max_age_secs,
+        }
+    }
+}
+
+fn parse_csv_or(raw: Option<String>, default: Vec<String>) -> Vec<String> {
+    match raw {
+        None => default,
+        Some(v) => v
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect(),
+    }
+}
+
+fn parse_u64_range(
+    raw: Option<String>,
+    key: &'static str,
+    default: u64,
+    min: u64,
+    max: u64,
+) -> Result<u64, ConfigError> {
+    let val = parse_u64_or(raw, key, default)?;
+    if val < min || val > max {
+        return Err(ConfigError::InvalidValue {
+            key,
+            reason: format!("must be in {min}..={max}"),
+        });
+    }
+    Ok(val)
 }
 
 fn parse_bool_or(
