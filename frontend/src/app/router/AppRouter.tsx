@@ -7,11 +7,9 @@ import { LoadingFallback } from '@/shared/ui/LoadingFallback';
 
 const LoginPage = lazy(() => import('@/features/auth/LoginPage'));
 const AuthCallbackPage = lazy(() => import('@/features/auth/AuthCallbackPage'));
-const StudentDashboardPage = lazy(() => import('@/features/student/StudentDashboardPage'));
-const LecturerDashboardPage = lazy(() => import('@/features/lecturer/LecturerDashboardPage'));
-const AdminAcademicPage = lazy(() => import('@/features/admin/academic/AdminAcademicPage'));
-const AdminOperationsPage = lazy(() => import('@/features/admin/operations/AdminOperationsPage'));
-const AdminEnrollmentPage = lazy(() => import('@/features/admin/enrollment/AdminEnrollmentPage'));
+const StudentRoutes = lazy(() => import('@/features/student/StudentRoutes'));
+const LecturerRoutes = lazy(() => import('@/features/lecturer/LecturerRoutes'));
+const AdminRoutes = lazy(() => import('@/features/admin/AdminRoutes'));
 
 function RootRedirect() {
   const { session } = useAuth();
@@ -36,21 +34,19 @@ export function AppRouter() {
       <Routes>
         <Route path="/" element={<RootRedirect />} />
         <Route path="/login" element={<LoginPage />} />
-        <Route path="/auth/callback" element={<AuthCallbackPage />} />
+        <Route path="/oidc/callback" element={<AuthCallbackPage />} />
 
         <Route element={<BaseLayout />}>
           <Route element={<RoleGuard allowedRoles={['STUDENT']} />}>
-            <Route path="/student" element={<StudentDashboardPage />} />
+            <Route path="/student/*" element={<StudentRoutes />} />
           </Route>
 
           <Route element={<RoleGuard allowedRoles={['LECTURER']} />}>
-            <Route path="/lecturer" element={<LecturerDashboardPage />} />
+            <Route path="/lecturer/*" element={<LecturerRoutes />} />
           </Route>
 
           <Route element={<RoleGuard allowedRoles={['ACADEMIC_ADMIN']} />}>
-            <Route path="/admin/academic" element={<AdminAcademicPage />} />
-            <Route path="/admin/operations" element={<AdminOperationsPage />} />
-            <Route path="/admin/enrollment" element={<AdminEnrollmentPage />} />
+            <Route path="/admin/*" element={<AdminRoutes />} />
           </Route>
         </Route>
 

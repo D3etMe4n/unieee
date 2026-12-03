@@ -11,14 +11,19 @@ export default function AuthCallbackPage() {
   useEffect(() => {
     const code = searchParams.get('code');
     const state = searchParams.get('state');
-    const authError = searchParams.get('error_description') ?? searchParams.get('error');
+    const rawError = searchParams.get('error')?.trim();
+    const rawErrorDescription = searchParams.get('error_description')?.trim();
+    const authError =
+      rawErrorDescription && rawError && rawErrorDescription !== rawError
+        ? `${rawError} — ${rawErrorDescription}`
+        : rawErrorDescription || rawError || null;
 
     if (authError) {
-      setError(authError);
+      setError(`Đăng nhập thất bại: ${authError}`);
       return;
     }
     if (!code) {
-      setError('Missing authorization code in OIDC callback.');
+      setError('Thiếu mã xác thực (authorization code) từ Keycloak.');
       return;
     }
 
@@ -38,7 +43,7 @@ export default function AuthCallbackPage() {
       })
       .catch((err: unknown) => {
         if (!cancelled) {
-          setError(err instanceof Error ? err.message : 'Sign-in failed');
+          setError(err instanceof Error ? err.message : 'Đăng nhập thất bại.');
         }
       });
 
@@ -49,17 +54,32 @@ export default function AuthCallbackPage() {
 
   if (error) {
     return (
-      <main style={{ maxWidth: '28rem', margin: '4rem auto', fontFamily: 'system-ui, sans-serif' }}>
-        <h1>Authentication Error</h1>
-        <p>{error}</p>
-        <Link to="/login">Back to Sign In</Link>
+      <main className="auth-page">
+        <div className="auth-container" style={{ maxWidth: '34rem' }}>
+          <section className="auth-card" role="alert">
+            <h1>Đăng nhập thất bại</h1>
+            <p className="text-muted">{error}</p>
+            <div>
+              <Link to="/login" className="btn btn-primary">
+                Quay lại trang đăng nhập
+              </Link>
+            </div>
+          </section>
+        </div>
       </main>
     );
   }
 
   return (
-    <main style={{ maxWidth: '28rem', margin: '4rem auto', fontFamily: 'system-ui, sans-serif' }}>
-      <p>Completing OIDC PKCE sign-in...</p>
+    <main className="auth-page">
+      <div className="auth-container" style={{ maxWidth: '34rem' }}>
+        <section className="auth-card" role="status" aria-live="polite">
+          <h1>Đang hoàn tất xác thực OIDC</h1>
+          <p className="text-muted">
+            Hệ thống đang trao đổi mã xác thực PKCE với Keycloak. Vui lòng chờ trong giây lát...
+          </p>
+        </section>
+      </div>
     </main>
   );
 }

@@ -17,15 +17,30 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
   }
 
   componentDidCatch(_error: Error, _info: ErrorInfo): void {
-    // Handled by fallback UI; no noisy client telemetry in skeleton stage.
+    // Fallback UI displays structured Vietnamese recovery instructions.
   }
 
   render() {
     if (this.state.hasError) {
       return (
-        <main style={{ padding: '2rem', fontFamily: 'sans-serif' }}>
-          <h1>Something went wrong</h1>
-          <p>{this.state.message}</p>
+        <main className="auth-page">
+          <div className="auth-container">
+            <section className="auth-card" role="alert">
+              <h1>Ứng dụng gặp sự cố hiển thị</h1>
+              <p className="text-muted">
+                {this.state.message || 'Đã xảy ra lỗi không mong muốn trong giao diện.'}
+              </p>
+              <div>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => window.location.reload()}
+                >
+                  Tải lại trang
+                </button>
+              </div>
+            </section>
+          </div>
         </main>
       );
     }

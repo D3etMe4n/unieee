@@ -6,12 +6,14 @@ export interface HttpRequestOptions extends Omit<RequestInit, 'body' | 'headers'
   headers?: Record<string, string>;
   token?: string | null;
   idempotencyKey?: string;
+  onUnauthorizedRefresh?: () => Promise<string | null>;
 }
 
-function buildHeaders(options: HttpRequestOptions): Headers {
+function buildHeaders(options: HttpRequestOptions, overrideToken?: string | null): Headers {
   const headers = new Headers(options.headers);
-  if (options.token) {
-    headers.set('Authorization', `Bearer ${options.token}`);
+  const activeToken = overrideToken !== undefined ? overrideToken : options.token;
+  if (activeToken) {
+    headers.set('Authorization', `Bearer ${activeToken}`);
   }
   if (options.idempotencyKey) {
     headers.set('Idempotency-Key', options.idempotencyKey);
@@ -43,20 +45,36 @@ async function parseErrorResponse(response: Response, path: string): Promise<Api
     type: 'urn:unieee:error:HTTP_ERROR',
     title: response.statusText || 'HTTP Error',
     status: response.status,
-    detail: `Request failed with HTTP ${response.status}`,
+    detail: `Yêu cầu thất bại với mã HTTP ${response.status}`,
     instance: path,
     errorCode: `HTTP_${response.status}`,
   };
   return new ApiProblemError(fallback, retryAfterSeconds);
 }
 
+async function executeFetch(
+  url: string,
+  options: HttpRequestOptions,
+  overrideToken?: string | null,
+): Promise<Response> {
+  const { body: rawBody, token: _t, idempotencyKey: _ik, onUnauthorizedRefresh: _r, ...rest } = options;
+  return fetch(url, {
+    ...rest,
+    headers: buildHeaders(options, overrideToken),
+    body: rawBody !== undefined ? JSON.stringify(rawBody) : undefined,
+  });
+}
+
 export async function apiRequest<T>(path: string, options: HttpRequestOptions = {}): Promise<T> {
   const url = `${env.apiBaseUrl}${path}`;
-  const response = await fetch(url, {
-    ...options,
-    headers: buildHeaders(options),
-    body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
-  });
+  let response = await executeFetch(url, options);
+
+  if (response.status === 401 && options.onUnauthorizedRefresh) {
+    const refreshedToken = await options.onUnauthorizedRefresh();
+    if (refreshedToken) {
+      response = await executeFetch(url, options, refreshedToken);
+    }
+  }
 
   if (!response.ok) {
     throw await parseErrorResponse(response, path);
