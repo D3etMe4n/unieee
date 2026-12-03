@@ -22,6 +22,7 @@ Usage:
 
 Commands:
   up [options]                          Start core stack (optionally with hot-path, monitoring & TLS mode)
+     --demo                             Start core + frontend + hot-path + SSE with idempotent demo seed & AI config
      --hot-path                         Include Kafka & Hot Path registration cluster
      --monitoring                       Include Prometheus, Grafana & internal metrics exporters
      --build                            Rebuild service images before starting containers
@@ -45,6 +46,7 @@ Commands:
 
 Examples:
   ./scripts/unieee.sh up
+  ./scripts/unieee.sh up --demo
   ./scripts/unieee.sh up --tls-mode custom --cert /path/to/fullchain.pem --key /path/to/privkey.pem
   ./scripts/unieee.sh up --tls-mode letsencrypt --domain reg.example.edu.vn --email admin@example.edu.vn --no-staging
   ./scripts/unieee.sh up --tls-mode cloudflared
@@ -88,10 +90,65 @@ shift
 load_env_file "$ROOT_DIR"
 detect_runtime "$RUNTIME_ARG"
 
+DEMO_AI_MODE="disabled"
+
+load_demo_ai_env() {
+    DEMO_AI_MODE="fallback"
+    local demo_key_file="$ROOT_DIR/.demo-api-key"
+
+    if [ -f "$demo_key_file" ]; then
+        set -a
+        # shellcheck disable=SC1090
+        . "$demo_key_file"
+        set +a
+        if [ -n "${OPENAI_API_KEY:-}" ]; then
+            export SPRING_AI_CHAT_PROVIDER="openai"
+            export OPENAI_BASE_URL="${OPENAI_BASE_URL:-https://api.deepseek.com}"
+            export OPENAI_CHAT_MODEL="${OPENAI_CHAT_MODEL:-deepseek-chat}"
+            export OPENAI_CHAT_TEMPERATURE="${OPENAI_CHAT_TEMPERATURE:-0.2}"
+            export AI_ADVISOR_TIMEOUT="${AI_ADVISOR_TIMEOUT:-30s}"
+            DEMO_AI_MODE="deepseek"
+            log_info "Demo AI Advisor: OpenAI-compatible DeepSeek mode enabled (key loaded from .demo-api-key; secret redacted)"
+        else
+            export SPRING_AI_CHAT_PROVIDER="none"
+            log_warn "Demo AI Advisor: .demo-api-key did not define OPENAI_API_KEY; using deterministic fallback"
+        fi
+    else
+        export SPRING_AI_CHAT_PROVIDER="none"
+        log_warn "Demo AI Advisor: .demo-api-key not found; using deterministic fallback"
+    fi
+}
+
+print_demo_summary() {
+    local https_port="${UNIEEE_HTTPS_PORT:-8443}"
+    local ai_mode="$1"
+    local window_id="$2"
+
+    printf "\n"
+    printf "==============================================================================\n"
+    printf " unieee DEMO ENVIRONMENT READY\n"
+    printf "==============================================================================\n"
+    printf " Web Portal (Reverse Proxy): https://localhost:%s\n" "$https_port"
+    printf " Active Hot-Path Term      : 2026-FALL (REGISTRATION_OPEN, window: %s)\n" "$window_id"
+    printf " Survey & Admin CRUD Term  : 2027-SPRING (SURVEY_OPEN, Admin overrides allowed)\n"
+    printf " AI Advisor Mode           : %s\n" "$ai_mode"
+    printf "------------------------------------------------------------------------------\n"
+    printf " %-14s | %-13s | %-14s | %s\n" "USERNAME" "PASSWORD" "ROLE" "DEMO SCENARIO"
+    printf " %-14s-+-%-13s-+-%-14s-+-%s\n" "--------------" "-------------" "--------------" "------------------------------"
+    printf " %-14s | %-13s | %-14s | %s\n" "admin01" "Admin@123" "ACADEMIC_ADMIN" "Full CRUD, policies, windows"
+    printf " %-14s | %-13s | %-14s | %s\n" "gv.demo01" "Lecturer@123" "LECTURER" "Sections & class rosters (FIT)"
+    printf " %-14s | %-13s | %-14s | %s\n" "gv.demo02" "Lecturer@123" "LECTURER" "SE/AI/Math sections & rosters"
+    printf " %-14s | %-13s | %-14s | %s\n" "sv.demo01" "Student@123" "STUDENT" "Clean standing, CS201 C (IMPROVE)"
+    printf " %-14s | %-13s | %-14s | %s\n" "sv.demo02" "Student@123" "STUDENT" "CS201 F (RETAKE), no CS203/301"
+    printf " %-14s | %-13s | %-14s | %s\n" "sv.demo03" "Student@123" "STUDENT" "Tuition debt (4.5M) hold test"
+    printf "==============================================================================\n\n"
+}
+
 cmd_up() {
     local profile="core"
     local build_flag=false
     local monitoring_flag=false
+    local demo_flag=false
     local tls_mode="${UNIEEE_TLS_MODE:-custom}"
     local domain="${UNIEEE_DOMAIN:-localhost}"
     local le_email="${UNIEEE_LETSENCRYPT_EMAIL:-}"
@@ -102,6 +159,10 @@ cmd_up() {
 
     while [ $# -gt 0 ]; do
         case "$1" in
+            --demo)
+                demo_flag=true
+                shift
+                ;;
             --hot-path)
                 profile="hot-path"
                 shift
@@ -192,7 +253,12 @@ cmd_up() {
         export UNIEEE_MONITORING_ENABLED="true"
     fi
 
-    log_info "Starting unieee stack (runtime=$CTR_RUNTIME, profile=$profile, monitoring=${UNIEEE_MONITORING_ENABLED:-false}, tls_mode=$tls_mode)..."
+    if [ "$demo_flag" = true ]; then
+        export UNIEEE_DEMO_ENABLED="true"
+        load_demo_ai_env
+    fi
+
+    log_info "Starting unieee stack (runtime=$CTR_RUNTIME, profile=$profile, demo=$demo_flag, monitoring=${UNIEEE_MONITORING_ENABLED:-false}, tls_mode=$tls_mode)..."
     local -a compose_up_args=(up -d --wait --remove-orphans)
     if [ "$build_flag" = true ]; then
         compose_up_args+=(--build)
@@ -203,6 +269,31 @@ cmd_up() {
         reload_reverse_proxy
     elif [ "$tls_mode" = "cloudflared" ] && [ "$cf_submode" = "cf-quick" ]; then
         log_info "To inspect your temporary Quick Tunnel URL, run: ./scripts/unieee.sh logs cloudflared-quick"
+    fi
+
+    if [ "$demo_flag" = true ]; then
+        local demo_win_file demo_window_id
+        demo_win_file=$(mktemp)
+        log_info "Seeding idempotent demo data across Keycloak and PostgreSQL..."
+        if ! python3 "$SCRIPT_DIR/lib/demo_seed.py" \
+            --base-url "https://127.0.0.1:${UNIEEE_HTTPS_PORT:-8443}" \
+            --keycloak-admin-url "http://127.0.0.1:${UNIEEE_KEYCLOAK_ADMIN_PORT:-8180}" \
+            --window-id-file "$demo_win_file"; then
+            rm -f "$demo_win_file"
+            return 1
+        fi
+        demo_window_id=$(cat "$demo_win_file")
+        rm -f "$demo_win_file"
+
+        local -a prep_args=(--term "2026-FALL")
+        if [ "$build_flag" = true ]; then
+            prep_args+=(--build)
+        fi
+        cmd_prepare_registration "${prep_args[@]}"
+        cmd_open_registration --term "2026-FALL" --window "$demo_window_id"
+        check_health
+        print_demo_summary "$DEMO_AI_MODE" "$demo_window_id"
+        return 0
     fi
 
     if [ "${UNIEEE_MONITORING_ENABLED:-false}" = "true" ]; then
@@ -325,6 +416,9 @@ cmd_logs() {
 }
 
 case "$COMMAND" in
+    --demo)
+        cmd_up --demo "$@"
+        ;;
     up)
         cmd_up "$@"
         ;;
