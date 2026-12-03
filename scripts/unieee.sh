@@ -132,7 +132,7 @@ print_demo_summary() {
     printf " Active Hot-Path Term      : 2026-FALL (REGISTRATION_OPEN, window: %s)\n" "$window_id"
     printf " Survey & Admin CRUD Term  : 2027-SPRING (SURVEY_OPEN, Admin overrides allowed)\n"
     printf " AI Advisor Mode           : %s\n" "$ai_mode"
-    printf "------------------------------------------------------------------------------\n"
+    printf "%s\n" "------------------------------------------------------------------------------"
     printf " %-14s | %-13s | %-14s | %s\n" "USERNAME" "PASSWORD" "ROLE" "DEMO SCENARIO"
     printf " %-14s-+-%-13s-+-%-14s-+-%s\n" "--------------" "-------------" "--------------" "------------------------------"
     printf " %-14s | %-13s | %-14s | %s\n" "admin01" "Admin@123" "ACADEMIC_ADMIN" "Full CRUD, policies, windows"
@@ -141,7 +141,7 @@ print_demo_summary() {
     printf " %-14s | %-13s | %-14s | %s\n" "sv.demo01" "Student@123" "STUDENT" "Clean standing, CS201 C (IMPROVE)"
     printf " %-14s | %-13s | %-14s | %s\n" "sv.demo02" "Student@123" "STUDENT" "CS201 F (RETAKE), no CS203/301"
     printf " %-14s | %-13s | %-14s | %s\n" "sv.demo03" "Student@123" "STUDENT" "Tuition debt (4.5M) hold test"
-    printf "==============================================================================\n\n"
+    printf "%s\n\n" "=============================================================================="
 }
 
 cmd_up() {
