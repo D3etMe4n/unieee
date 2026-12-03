@@ -1,0 +1,15 @@
+name: unieee
+
+services:
+  core-java:
+    environment:
+      SPRING_AI_CHAT_PROVIDER: ${SPRING_AI_CHAT_PROVIDER:-none}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-disabled}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-https://api.deepseek.com}
+      OPENAI_CHAT_MODEL: ${OPENAI_CHAT_MODEL:-deepseek-chat}
+      OPENAI_CHAT_TEMPERATURE: ${OPENAI_CHAT_TEMPERATURE:-0.2}
+      AI_ADVISOR_TIMEOUT: ${AI_ADVISOR_TIMEOUT:-30s}
+    networks:
+      - edge
+      - app
+      - data
