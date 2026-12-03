@@ -13,3 +13,7 @@ services:
       - edge
       - app
       - data
+
+  frontend:
+    environment:
+      UNIEEE_DEMO_ENABLED: "true"
