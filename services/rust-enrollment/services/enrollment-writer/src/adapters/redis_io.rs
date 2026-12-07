@@ -1,25 +1,20 @@
 use crate::config::WriterConfig;
 use crate::core::{
     RedisBatchUpdate, RedisSectionSeatsPayload, RedisTermSectionSummaryPayload, RedisWriterSink,
-    SectionSeatSnapshot, WriterProcessor,
+    SectionSeatSnapshot,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use futures_util::StreamExt;
 use redis::sentinel::{Sentinel, SentinelNodeConnectionInfo};
 use redis::{Client, ConnectionInfo, RedisConnectionInfo};
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::time::Duration;
-use tokio::sync::{watch, Mutex};
-use tokio::task::JoinHandle;
-use tracing::warn;
+use tokio::sync::Mutex;
 use unieee_domain::HotPathEnrollmentState;
 use unieee_events::{
     encode_json, event_status_cache_key, section_seats_cache_key, student_timetable_cache_key,
-    term_sections_cache_key, EventStatusCachePayload, HotPathPubSubMessage, RevertEvent,
-    SeatConfirmedEvent, REDIS_CHANNEL_ENROLLMENT_REVERT, REDIS_CHANNEL_GATE_CONTROL,
-    REDIS_CHANNEL_SEAT_CONFIRMED,
+    term_sections_cache_key, EventStatusCachePayload, RevertEvent, SeatConfirmedEvent,
+    REDIS_CHANNEL_ENROLLMENT_REVERT, REDIS_CHANNEL_SEAT_CONFIRMED,
 };
 
 #[derive(Clone)]
@@ -119,14 +114,6 @@ impl RedisBackend {
             .get_multiplexed_async_connection()
             .await
             .map_err(|e| format!("Redis connection error: {e}"))
-    }
-
-    pub async fn get_pubsub(&self) -> Result<redis::aio::PubSub, String> {
-        let client = self.resolve_master_client().await?;
-        client
-            .get_async_pubsub()
-            .await
-            .map_err(|e| format!("Redis pubsub error: {e}"))
     }
 }
 
@@ -321,67 +308,4 @@ impl RedisWriterSink for RedisWriterAdapter {
             .await
             .map_err(|e| format!("Redis revert pipeline PUBLISH failed: {e}"))
     }
-}
-
-pub fn dispatch_gate_control_payload(processor: &WriterProcessor, channel: &str, payload: &str) {
-    match HotPathPubSubMessage::decode_channel_message(channel, payload) {
-        Ok(HotPathPubSubMessage::GateControl(ev)) => {
-            processor.observe_gate_control(&ev);
-        }
-        Ok(_) => {}
-        Err(err) => {
-            warn!(channel, error = %err, "ignored invalid Redis GateControl payload");
-        }
-    }
-}
-
-pub fn spawn_gate_control_listener(
-    backend: RedisBackend,
-    processor: Arc<WriterProcessor>,
-    mut shutdown: watch::Receiver<bool>,
-) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        loop {
-            if *shutdown.borrow() {
-                break;
-            }
-            match backend.get_pubsub().await {
-                Ok(mut pubsub) => {
-                    if let Err(err) = pubsub.subscribe(&[REDIS_CHANNEL_GATE_CONTROL]).await {
-                        warn!(error = %err, "Redis SUBSCRIBE gate_control failed; retrying");
-                        tokio::time::sleep(Duration::from_secs(1)).await;
-                        continue;
-                    }
-                    let mut stream = pubsub.on_message();
-                    loop {
-                        tokio::select! {
-                            changed = shutdown.changed() => {
-                                if changed.is_err() || *shutdown.borrow() {
-                                    return;
-                                }
-                            }
-                            maybe_msg = stream.next() => {
-                                match maybe_msg {
-                                    Some(msg) => {
-                                        let channel = msg.get_channel_name().to_owned();
-                                        if let Ok(payload) = msg.get_payload::<String>() {
-                                            dispatch_gate_control_payload(&processor, &channel, &payload);
-                                        }
-                                    }
-                                    None => {
-                                        warn!("Redis gate_control stream ended; reconnecting");
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                Err(err) => {
-                    warn!(error = %err, "Redis gate_control connection failed; retrying");
-                }
-            }
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        }
-    })
 }

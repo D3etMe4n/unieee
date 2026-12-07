@@ -6,9 +6,7 @@
 use anyhow::Context;
 use enrollment_writer::adapters::kafka::{spawn_writer_consumer_loop, RdkafkaDlqPublisher};
 use enrollment_writer::adapters::postgres::PgWriterRepository;
-use enrollment_writer::adapters::redis_io::{
-    connect_redis_backend, spawn_gate_control_listener, RedisWriterAdapter,
-};
+use enrollment_writer::adapters::redis_io::{connect_redis_backend, RedisWriterAdapter};
 use enrollment_writer::config::WriterConfig;
 use enrollment_writer::core::{
     OutcomePublisher, WriterProcessor, WriterProcessorConfig, WriterReadiness,
@@ -64,8 +62,6 @@ async fn main() -> anyhow::Result<()> {
     processor.set_readiness(WriterReadiness::Ready);
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let gate_handle =
-        spawn_gate_control_listener(redis_backend, Arc::clone(&processor), shutdown_rx.clone());
     let consumer_handle = spawn_writer_consumer_loop(
         cfg.kafka_brokers.clone(),
         cfg.kafka_group_id.clone(),
@@ -88,7 +84,6 @@ async fn main() -> anyhow::Result<()> {
 
     let _ = shutdown_tx.send(true);
     let _ = tokio::time::timeout(Duration::from_secs(5), consumer_handle).await;
-    drop(gate_handle);
     Ok(())
 }
 

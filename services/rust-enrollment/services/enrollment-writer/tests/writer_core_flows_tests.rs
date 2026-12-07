@@ -26,7 +26,7 @@ use unieee_domain::{
 };
 use unieee_events::{
     encode_json, DeadLetterEvent, EnrollmentCommandEvent, EnrollmentOutcomeEvent,
-    EnrollmentOutcomeStatus, GateControlEvent, RevertEvent,
+    EnrollmentOutcomeStatus, RevertEvent,
 };
 
 struct PgSectionRow {
@@ -694,13 +694,6 @@ async fn idempotency_prevents_double_count_and_reemits_outcomes_on_crash_recover
     let student_stale = StudentId::new_v4();
     repo.insert_section(SectionId::new(301), term, course, "SEC-301", 1, 0, "OPEN")
         .await;
-    proc.observe_gate_control(&GateControlEvent::new(
-        term,
-        GateState::Open,
-        None,
-        2,
-        Utc::now(),
-    ));
 
     let cmd_ok = make_cmd(term, student_ok, 301, course, EnrollmentAction::Register, 2);
     let r1 = proc
@@ -711,6 +704,7 @@ async fn idempotency_prevents_double_count_and_reemits_outcomes_on_crash_recover
     assert_eq!(r1.duplicate_skipped_count, 1);
     assert_eq!(r1.outcomes_published_count, 1);
     assert_eq!(outcome_pub.events.lock().await.len(), 1);
+    assert_eq!(proc.current_epoch(term), 2);
 
     // Simulate crash between DB commit and Kafka outcome produce on a mixed batch (CONFIRMED + REJECTED + STALE_EPOCH).
     let cmd_confirm = make_cmd(
@@ -830,21 +824,20 @@ async fn epoch_fencing_emits_stale_outcome_and_tolerates_redis_outage() {
     repo.insert_section(SectionId::new(401), term, course, "SEC-401", 10, 0, "OPEN")
         .await;
 
-    // Seed epoch from PG then advance via GateControlEvent to epoch 3
-    proc.bootstrap_epochs().await.unwrap();
-    let gate = GateControlEvent::new(term, GateState::Open, None, 3, Utc::now());
-    proc.observe_gate_control(&gate);
-    assert_eq!(proc.current_epoch(term), 3);
+    // Advance epoch naturally via Kafka command ordering (epoch=3) and test bootstrap_epochs() from PG
+    let cmd_new = make_cmd(term, s_new, 401, course, EnrollmentAction::Register, 3);
+    let cmd_old = make_cmd(term, s_old, 401, course, EnrollmentAction::Register, 2);
 
     // Simulate Redis outage: Kafka outcomes still succeed and batch commits cleanly!
     redis.fail_revert.store(true, Ordering::Release);
     redis.fail_confirmed.store(true, Ordering::Release);
 
     let cmds = vec![
-        make_cmd(term, s_old, 401, course, EnrollmentAction::Register, 2), // stale!
-        make_cmd(term, s_new, 401, course, EnrollmentAction::Register, 3), // valid!
+        cmd_new, // valid epoch 3 advances writer floor naturally
+        cmd_old, // stale zombie epoch 2 arriving after epoch 3!
     ];
     let report = proc.process_commands(&cmds, Utc::now()).await.unwrap();
+    assert_eq!(proc.current_epoch(term), 3);
     assert_eq!(report.confirmed_count, 1);
     assert_eq!(report.rejected_count, 1);
     assert_eq!(report.outcomes_published_count, 2);
@@ -853,6 +846,16 @@ async fn epoch_fencing_emits_stale_outcome_and_tolerates_redis_outage() {
         RuleErrorCode::StaleEpoch
     );
     assert_eq!(outcome_pub.events.lock().await.len(), 2);
+
+    // Restarted writer seeds epoch 3 from PG MAX(engine_epoch) via bootstrap_epochs()
+    let proc_restarted = make_processor_with_outcomes(
+        Arc::clone(&repo),
+        Arc::clone(&redis),
+        Arc::clone(&dlq),
+        Arc::clone(&outcome_pub),
+    );
+    proc_restarted.bootstrap_epochs().await.unwrap();
+    assert_eq!(proc_restarted.current_epoch(term), 3);
 
     let tracker = EpochTracker::default();
     let mut seed = HashMap::new();
