@@ -568,3 +568,107 @@ async fn kafka_replay_handles_revert_gate_control_and_zero_gap_resume_offsets() 
     assert_eq!(engine.gate_state(), GateState::Paused);
     assert!(engine.try_export_preload_dataset(now).is_ok());
 }
+
+#[tokio::test]
+async fn fresh_postgres_preload_without_disk_snapshot_forces_standby_when_term_active_or_failed_over(
+) {
+    let now = Utc::now();
+    let term_id = TermId::new_v4();
+    let c1 = CourseId::new_v4();
+    let sid = StudentId::new_v4();
+
+    // Case A: Snapshot absent AND dataset.engine_epoch > 1 (failover already occurred)
+    let dir_a = tempdir().unwrap();
+    let store_a = SnapshotStore::new(dir_a.path());
+    let mut ds_a = make_dataset(
+        term_id,
+        vec![make_section(term_id, 61, c1, "CS61", 3, 10, 0, 1, 1, 2)],
+        Vec::new(),
+        vec![make_student(sid, "S61", Some("sub-61"), "K24", "CSE")],
+        now,
+    );
+    ds_a.engine_epoch = 2;
+
+    let eng_a = EnrollmentEngine::new_awaiting_preload(
+        NodeRole::Active,
+        Arc::new(MockCommandPublisher::default()) as Arc<dyn CommandPublisher>,
+        SeatTentativeCoalescerHandle::disconnected(),
+        Arc::new(MockRevertDedupStore::default()) as Arc<dyn RevertDedupStore>,
+    );
+    let rep_a = eng_a
+        .bootstrap_or_recover(
+            &store_a,
+            &MockPreloadSource::new(ds_a),
+            &MockKafkaReplaySource::default(),
+            &MockFallbackEventLogSource::default(),
+            BootstrapOptions {
+                term_id: Some(term_id),
+                term_code: None,
+                configured_role: NodeRole::Active,
+                rejoin_as_standby_on_recovery: true,
+                replay_batch_size: 5000,
+                replay_throttle: Duration::ZERO,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(rep_a.source, BootstrapSourceKind::FreshPostgresPreload);
+    assert_eq!(rep_a.final_role, NodeRole::Standby);
+    assert_eq!(eng_a.role(), NodeRole::Standby);
+    assert_eq!(eng_a.epoch(), 2);
+
+    // Case B: Snapshot absent, dataset.engine_epoch == 1, but Kafka tail has replayed events > 0
+    let dir_b = tempdir().unwrap();
+    let store_b = SnapshotStore::new(dir_b.path());
+    let ds_b = make_dataset(
+        term_id,
+        vec![make_section(term_id, 62, c1, "CS62", 3, 10, 0, 1, 1, 2)],
+        Vec::new(),
+        vec![make_student(sid, "S62", Some("sub-62"), "K24", "CSE")],
+        now - ChronoDuration::minutes(1),
+    );
+    let kafka_b = MockKafkaReplaySource::default();
+    kafka_b
+        .batch
+        .lock()
+        .await
+        .commands
+        .push(EnrollmentCommandEvent::new(
+            EventId::new_v7(),
+            term_id,
+            sid,
+            SectionId::new(62),
+            c1,
+            EnrollmentAction::Register,
+            1,
+            now,
+        ));
+
+    let eng_b = EnrollmentEngine::new_awaiting_preload(
+        NodeRole::Active,
+        Arc::new(MockCommandPublisher::default()) as Arc<dyn CommandPublisher>,
+        SeatTentativeCoalescerHandle::disconnected(),
+        Arc::new(MockRevertDedupStore::default()) as Arc<dyn RevertDedupStore>,
+    );
+    let rep_b = eng_b
+        .bootstrap_or_recover(
+            &store_b,
+            &MockPreloadSource::new(ds_b),
+            &kafka_b,
+            &MockFallbackEventLogSource::default(),
+            BootstrapOptions {
+                term_id: Some(term_id),
+                term_code: None,
+                configured_role: NodeRole::Active,
+                rejoin_as_standby_on_recovery: true,
+                replay_batch_size: 5000,
+                replay_throttle: Duration::ZERO,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(rep_b.source, BootstrapSourceKind::FreshPostgresPreload);
+    assert_eq!(rep_b.replayed_events, 1);
+    assert_eq!(rep_b.final_role, NodeRole::Standby);
+    assert_eq!(eng_b.role(), NodeRole::Standby);
+}

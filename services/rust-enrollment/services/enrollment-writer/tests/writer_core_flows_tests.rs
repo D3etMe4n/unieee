@@ -1384,3 +1384,86 @@ async fn conflict_free_chunking_preserves_causal_order_and_uses_fast_batch_acros
     assert_eq!(guard.sections[&SectionId::new(701)].enrolled_count, 1);
     assert_eq!(guard.sections[&SectionId::new(702)].enrolled_count, 2);
 }
+
+#[tokio::test]
+async fn kafka_order_fencing_confirms_pre_failover_epoch1_and_rejects_post_failover_zombie_epoch1()
+{
+    let repo = Arc::new(FakePgWriterRepository::default());
+    let redis = Arc::new(MockRedisWriterSink::default());
+    let dlq = Arc::new(MockDlqPublisher::default());
+    let outcome_pub = Arc::new(MockOutcomePublisher::default());
+    let proc = make_processor_with_outcomes(
+        Arc::clone(&repo),
+        Arc::clone(&redis),
+        Arc::clone(&dlq),
+        Arc::clone(&outcome_pub),
+    );
+
+    let term = TermId::new_v4();
+    let c1 = CourseId::new_v4();
+    let s1 = StudentId::new_v4();
+    let s2 = StudentId::new_v4();
+    let s3 = StudentId::new_v4();
+    let s4 = StudentId::new_v4();
+    let s5 = StudentId::new_v4();
+
+    repo.insert_section(SectionId::new(801), term, c1, "CS801", 2, 0, "OPEN")
+        .await;
+
+    // Same-batch ordering: R1(epoch=1, pre-failover) -> R2(epoch=2, new primary) -> R3(epoch=1, zombie)
+    let r1 = make_cmd(term, s1, 801, c1, EnrollmentAction::Register, 1);
+    let r2 = make_cmd(term, s2, 801, c1, EnrollmentAction::Register, 2);
+    let r3 = make_cmd(term, s3, 801, c1, EnrollmentAction::Register, 1);
+
+    let rep = proc
+        .process_commands(&[r1.clone(), r2.clone(), r3.clone()], Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(rep.confirmed_count, 2);
+    assert_eq!(rep.rejected_count, 1);
+    assert_eq!(rep.reverted_events[0].event_id, r3.event_id);
+    assert_eq!(
+        rep.reverted_events[0].reason_code,
+        RuleErrorCode::StaleEpoch
+    );
+    assert_eq!(proc.current_epoch(term), 2);
+
+    let by_id: HashMap<EventId, EnrollmentOutcomeStatus> = rep
+        .outcomes
+        .iter()
+        .map(|o| (o.event_id, o.status))
+        .collect();
+    assert_eq!(by_id[&r1.event_id], EnrollmentOutcomeStatus::Confirmed);
+    assert_eq!(by_id[&r2.event_id], EnrollmentOutcomeStatus::Confirmed);
+    assert_eq!(by_id[&r3.event_id], EnrollmentOutcomeStatus::Reverted);
+
+    {
+        let guard = repo.state.lock().await;
+        assert_eq!(guard.sections[&SectionId::new(801)].enrolled_count, 2);
+    }
+
+    // Even if the first command from epoch=3 is rejected by a DB constraint (SectionFull on cap=2),
+    // EpochTracker must ratchet to 3 so a later zombie command with epoch=2 is rejected as StaleEpoch!
+    let r4_full_epoch3 = make_cmd(term, s4, 801, c1, EnrollmentAction::Register, 3);
+    let rep4 = proc
+        .process_commands(std::slice::from_ref(&r4_full_epoch3), Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(rep4.rejected_count, 1);
+    assert_eq!(
+        rep4.reverted_events[0].reason_code,
+        RuleErrorCode::SectionFull
+    );
+    assert_eq!(proc.current_epoch(term), 3);
+
+    let r5_zombie_epoch2 = make_cmd(term, s5, 801, c1, EnrollmentAction::Register, 2);
+    let rep5 = proc
+        .process_commands(std::slice::from_ref(&r5_zombie_epoch2), Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(rep5.rejected_count, 1);
+    assert_eq!(
+        rep5.reverted_events[0].reason_code,
+        RuleErrorCode::StaleEpoch
+    );
+}
