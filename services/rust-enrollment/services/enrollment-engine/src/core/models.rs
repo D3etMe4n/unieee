@@ -308,6 +308,7 @@ pub struct EngineRuntimeOptions {
     pub status_negative_cache_ttl: Duration,
     pub status_negative_cache_max_entries: usize,
     pub drain_timeout: Duration,
+    pub promote_catchup_timeout: Duration,
 }
 
 impl Default for EngineRuntimeOptions {
@@ -323,8 +324,18 @@ impl Default for EngineRuntimeOptions {
             status_negative_cache_ttl: Duration::from_secs(10),
             status_negative_cache_max_entries: 65_536,
             drain_timeout: Duration::from_secs(5),
+            promote_catchup_timeout: Duration::from_millis(1000),
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromoteReport {
+    pub role: NodeRole,
+    pub epoch: u64,
+    pub caught_up_events: usize,
+    pub catchup_timed_out: bool,
+    pub fencing_event_published: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

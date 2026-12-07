@@ -3,9 +3,9 @@ use crate::core::{
     PreloadSummarySnapshot, VerifiedClaims,
 };
 use crate::http::dto::{
-    DropRequest, EnrollmentAcceptedResponse, EnrollmentStatusResponse, HealthResponse,
-    MyEnrollmentItemResponse, MyEnrollmentsResponse, PromoteResponse, ReadinessResponse,
-    RegisterRequest, SectionSeatResponse,
+    DemoteResponse, DropRequest, EnrollmentAcceptedResponse, EnrollmentStatusResponse,
+    HealthResponse, MyEnrollmentItemResponse, MyEnrollmentsResponse, PromoteResponse,
+    ReadinessResponse, RegisterRequest, SectionSeatResponse,
 };
 use crate::http::error::{
     ApiError, ProblemJson, HEADER_RATE_LIMIT_LIMIT, HEADER_RATE_LIMIT_REMAINING,
@@ -406,10 +406,36 @@ pub async fn promote_handler(
     let instance = uri.path();
     verify_internal_ops_token(&state, &headers, instance)?;
 
-    let next_epoch = state.engine.promote_to_active();
+    let report = state
+        .engine
+        .promote_with_catchup(Utc::now())
+        .await
+        .map_err(|err| ApiError::from(err).with_instance(instance))?;
     Ok(Json(PromoteResponse {
+        role: report.role.as_str(),
+        epoch: report.epoch,
+        caught_up_events: report.caught_up_events,
+        catchup_timed_out: report.catchup_timed_out,
+        fencing_event_published: report.fencing_event_published,
+    }))
+}
+
+pub async fn demote_handler(
+    State(state): State<AppState>,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Result<Json<DemoteResponse>, ApiError> {
+    let instance = uri.path();
+    verify_internal_ops_token(&state, &headers, instance)?;
+
+    let drained = state
+        .engine
+        .demote_to_standby_and_drain(state.engine.drain_timeout())
+        .await;
+    Ok(Json(DemoteResponse {
         role: state.engine.role().as_str(),
-        epoch: next_epoch,
+        epoch: state.engine.epoch(),
+        drained,
     }))
 }
 

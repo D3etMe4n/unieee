@@ -3,12 +3,13 @@ use crate::core::models::{
     ActiveEnrollment, BootstrapOptions, BootstrapReport, BootstrapSourceKind,
     CoursePrerequisiteEdge, DeltaOutcome, EngineError, EngineReadiness, EngineRuntimeOptions,
     EnrollmentAccepted, EventStatusRecord, NodeRole, PreloadDataset, PreloadSummarySnapshot,
-    ReplayEventRecord, RevertOutcome, SectionMeta, SectionSeatView, StudentEnrollmentItemView,
-    StudentEnrollmentsView, StudentState, SweepReport,
+    PromoteReport, ReplayEventRecord, RevertOutcome, SectionMeta, SectionSeatView,
+    StudentEnrollmentItemView, StudentEnrollmentsView, StudentState, SweepReport,
 };
 use crate::core::ports::{
     CommandPublisher, EventStatusCacheReader, EventStatusFallbackStore, FallbackEventLogSource,
-    KafkaReplaySource, PreloadSource, PublishError, RevertDedupStore,
+    GateControlPublisher, KafkaReplaySource, PreloadSource, PromoteCatchUpSource, PublishError,
+    RevertDedupStore,
 };
 use crate::core::rules::{
     evaluate_credit_limit, evaluate_prerequisites, evaluate_retake_improve,
@@ -23,7 +24,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicI64, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{watch, Notify, Semaphore};
+use tokio::sync::{watch, Mutex as AsyncMutex, Notify, Semaphore};
 use tokio::task::JoinHandle;
 use tracing::warn;
 use unieee_cacheline::{SeatSlotTable, SectionSeatSlot, SectionSlotState, ShardedMap};
@@ -273,6 +274,9 @@ pub struct EnrollmentEngine {
     revert_dedup: Arc<dyn RevertDedupStore>,
     event_status_cache: Option<Arc<dyn EventStatusCacheReader>>,
     event_status_pg: Option<Arc<dyn EventStatusFallbackStore>>,
+    promote_lock: AsyncMutex<()>,
+    promote_catchup: Option<Arc<dyn PromoteCatchUpSource>>,
+    gate_control_publisher: Option<Arc<dyn GateControlPublisher>>,
 }
 
 impl EnrollmentEngine {
@@ -334,6 +338,9 @@ impl EnrollmentEngine {
             revert_dedup,
             event_status_cache: None,
             event_status_pg: None,
+            promote_lock: AsyncMutex::new(()),
+            promote_catchup: None,
+            gate_control_publisher: None,
         }
     }
 
@@ -345,6 +352,17 @@ impl EnrollmentEngine {
     ) -> Self {
         self.event_status_cache = event_status_cache;
         self.event_status_pg = event_status_pg;
+        self
+    }
+
+    #[must_use]
+    pub fn with_promote_hooks(
+        mut self,
+        promote_catchup: Option<Arc<dyn PromoteCatchUpSource>>,
+        gate_control_publisher: Option<Arc<dyn GateControlPublisher>>,
+    ) -> Self {
+        self.promote_catchup = promote_catchup;
+        self.gate_control_publisher = gate_control_publisher;
         self
     }
 
@@ -411,6 +429,11 @@ impl EnrollmentEngine {
     #[must_use]
     pub fn term_id(&self) -> TermId {
         self.catalog.load().term_id
+    }
+
+    #[must_use]
+    pub fn active_window_id(&self) -> Option<WindowId> {
+        self.policy_state.load().active_window_id
     }
 
     #[must_use]
@@ -646,11 +669,13 @@ impl EnrollmentEngine {
             .await
             .map_err(EngineError::Internal)?;
         let term_id = dataset.term_id;
+        let dataset_epoch = dataset.engine_epoch;
         let kafka_from_ms = dataset.created_at.timestamp_millis();
         let meta = snapshot_store
             .write_atomic(&dataset, kafka_from_ms)
             .map_err(|e| EngineError::Internal(format!("failed to write preload snapshot: {e}")))?;
-        self.hydrate_from_dataset(dataset, opts.configured_role)?;
+        // Always hydrate as STANDBY while syncing so we never accept traffic before replay completes.
+        self.hydrate_from_dataset(dataset, NodeRole::Standby)?;
 
         let mut replayed = 0usize;
         let mut resume_offsets = Vec::new();
@@ -663,12 +688,30 @@ impl EnrollmentEngine {
             )
             .increment(replayed as u64);
         }
+
+        let final_role = if opts.rejoin_as_standby_on_recovery
+            && (dataset_epoch > 1 || self.epoch() > 1 || replayed > 0)
+        {
+            if opts.configured_role == NodeRole::Active {
+                warn!(
+                    term_id = %term_id,
+                    dataset_epoch,
+                    effective_epoch = self.epoch(),
+                    replayed_events = replayed,
+                    "fresh PG preload detected active/failover term state without disk snapshot; forcing STANDBY role to prevent split-brain"
+                );
+            }
+            NodeRole::Standby
+        } else {
+            opts.configured_role
+        };
+        self.role.store(final_role as u8, Ordering::SeqCst);
         self.set_readiness(EngineReadiness::Ready);
 
         Ok(BootstrapReport {
             source: BootstrapSourceKind::FreshPostgresPreload,
             term_id,
-            final_role: opts.configured_role,
+            final_role,
             replayed_events: replayed,
             checkpoint_seq: self.checkpoint_seq(),
             snapshot_sha256: meta.checksum_sha256,
@@ -849,45 +892,81 @@ impl EnrollmentEngine {
         let event_id = EventId::new_v7();
         let mut engine_epoch = self.epoch();
 
+        enum ReserveOutcome {
+            Ok(unieee_cacheline::SeatReservation),
+            Rule(RuleViolation),
+            Demoted,
+        }
+
         let reservation_res = {
             // Scope ArcSwap Guard strictly before `.await` so future remains `Send` with zero heap clone.
             let policy_state = self.policy_state.load();
             self.students.with_write(&student_id, |opt_student| {
                 let Some(student) = opt_student else {
-                    return Err(RuleViolation::new(
+                    return ReserveOutcome::Rule(RuleViolation::new(
                         RuleErrorCode::StudentNotFound,
                         format!("Student {student_id} not preloaded"),
                     ));
                 };
 
-                evaluate_wave_eligibility(
+                if let Err(v) = evaluate_wave_eligibility(
                     &policy_state.policy,
                     policy_state.active_window_id,
                     student,
                     action,
                     now,
-                )?;
-                evaluate_tuition_and_standing(&policy_state.policy, student, action)?;
-                evaluate_retake_improve(
+                ) {
+                    return ReserveOutcome::Rule(v);
+                }
+                if let Err(v) = evaluate_tuition_and_standing(&policy_state.policy, student, action)
+                {
+                    return ReserveOutcome::Rule(v);
+                }
+                if let Err(v) = evaluate_retake_improve(
                     &policy_state.policy,
                     student,
                     section_meta.course_id,
                     &section_meta.course_code,
                     action,
-                )?;
-                evaluate_prerequisites(&policy_state.policy, student, prereqs, action)?;
-                evaluate_credit_limit(&policy_state.policy, student, section_meta.credits, action)?;
-                evaluate_schedule_conflict(
+                ) {
+                    return ReserveOutcome::Rule(v);
+                }
+                if let Err(v) =
+                    evaluate_prerequisites(&policy_state.policy, student, prereqs, action)
+                {
+                    return ReserveOutcome::Rule(v);
+                }
+                if let Err(v) = evaluate_credit_limit(
+                    &policy_state.policy,
+                    student,
+                    section_meta.credits,
+                    action,
+                ) {
+                    return ReserveOutcome::Rule(v);
+                }
+                if let Err(v) = evaluate_schedule_conflict(
                     &policy_state.policy,
                     &student.schedule_bitmask,
                     &section_meta.bitmask,
                     &section_meta.section_code,
                     action,
-                )?;
+                ) {
+                    return ReserveOutcome::Rule(v);
+                }
 
-                let reservation = slot
-                    .try_reserve()
-                    .map_err(|e| RuleViolation::new(e.to_rule_error_code(), e.to_string()))?;
+                let reservation = match slot.try_reserve() {
+                    Ok(r) => r,
+                    Err(e) => {
+                        return ReserveOutcome::Rule(RuleViolation::new(
+                            e.to_rule_error_code(),
+                            e.to_string(),
+                        ))
+                    }
+                };
+                if self.role.load(Ordering::SeqCst) != NodeRole::Active as u8 {
+                    let _ = slot.try_release();
+                    return ReserveOutcome::Demoted;
+                }
                 engine_epoch = reservation.epoch;
 
                 let credits_counted = policy_state
@@ -906,12 +985,12 @@ impl EnrollmentEngine {
                 student.processed_event_ids.insert(event_id);
                 student.recompute_schedule_and_credits(&catalog.sections_meta);
 
-                Ok(reservation)
+                ReserveOutcome::Ok(reservation)
             })
         };
 
         let reservation = match reservation_res {
-            Ok(r) => {
+            ReserveOutcome::Ok(r) => {
                 metrics::counter!(
                     "unieee_engine_seat_cas_total",
                     "action" => "register",
@@ -920,7 +999,8 @@ impl EnrollmentEngine {
                 .increment(1);
                 r
             }
-            Err(violation) => {
+            ReserveOutcome::Demoted => return Err(EngineError::NodeStandby),
+            ReserveOutcome::Rule(violation) => {
                 if violation.code == RuleErrorCode::SectionFull {
                     metrics::counter!(
                         "unieee_engine_seat_cas_total",
@@ -1110,24 +1190,32 @@ impl EnrollmentEngine {
 
         let event_id = EventId::new_v7();
 
+        enum DropOutcome {
+            Ok(u64, HotPathEnrollmentState, EventId),
+            Rule(RuleViolation),
+            Demoted,
+        }
+
         let drop_res = {
             // Scope ArcSwap Guard strictly before `.await` so future remains `Send` with zero heap clone.
             let policy_state = self.policy_state.load();
             self.students.with_write(&student_id, |opt_student| {
                 let Some(student) = opt_student else {
-                    return Err(RuleViolation::new(
+                    return DropOutcome::Rule(RuleViolation::new(
                         RuleErrorCode::StudentNotFound,
                         format!("Student {student_id} not preloaded"),
                     ));
                 };
 
-                evaluate_wave_eligibility(
+                if let Err(v) = evaluate_wave_eligibility(
                     &policy_state.policy,
                     policy_state.active_window_id,
                     student,
                     EnrollmentAction::Drop,
                     now,
-                )?;
+                ) {
+                    return DropOutcome::Rule(v);
+                }
 
                 let Some(pos) = student.active_enrollments.iter().position(|e| {
                     e.section_id == section_id
@@ -1136,7 +1224,7 @@ impl EnrollmentEngine {
                             HotPathEnrollmentState::Reserved | HotPathEnrollmentState::Confirmed
                         )
                 }) else {
-                    return Err(RuleViolation::new(
+                    return DropOutcome::Rule(RuleViolation::new(
                         RuleErrorCode::NotEnrolledInSection,
                         format!(
                             "Student does not hold an active enrollment for section {}",
@@ -1146,16 +1234,21 @@ impl EnrollmentEngine {
                 };
 
                 let credits_to_deduct = student.active_enrollments[pos].credits_counted;
-                evaluate_credit_limit(
+                if let Err(v) = evaluate_credit_limit(
                     &policy_state.policy,
                     student,
                     credits_to_deduct,
                     EnrollmentAction::Drop,
-                )?;
+                ) {
+                    return DropOutcome::Rule(v);
+                }
 
                 let prev_state = student.active_enrollments[pos].state;
                 let prev_event_id = student.active_enrollments[pos].last_event_id;
                 let entry_epoch = slot.epoch();
+                if self.role.load(Ordering::SeqCst) != NodeRole::Active as u8 {
+                    return DropOutcome::Demoted;
+                }
 
                 // Defer releasing RAM seat, schedule bitmask, and credits until Kafka ACKs the drop command.
                 student.active_enrollments[pos].state = HotPathEnrollmentState::DropPending;
@@ -1163,13 +1256,16 @@ impl EnrollmentEngine {
                 student.active_enrollments[pos].seat_released = false;
                 student.processed_event_ids.insert(event_id);
 
-                Ok((entry_epoch, prev_state, prev_event_id))
+                DropOutcome::Ok(entry_epoch, prev_state, prev_event_id)
             })
         };
 
         let (entry_epoch, prev_state, prev_event_id) = match drop_res {
-            Ok(v) => v,
-            Err(violation) => {
+            DropOutcome::Ok(entry_epoch, prev_state, prev_event_id) => {
+                (entry_epoch, prev_state, prev_event_id)
+            }
+            DropOutcome::Demoted => return Err(EngineError::NodeStandby),
+            DropOutcome::Rule(violation) => {
                 metrics::counter!(
                     "unieee_engine_rule_rejections_total",
                     "code" => violation.code.as_str()
@@ -1714,12 +1810,21 @@ impl EnrollmentEngine {
         &self,
         ev: &EnrollmentOutcomeEvent,
     ) -> Option<RevertOutcome> {
-        if ev.term_id != self.term_id() {
-            return None;
+        self.apply_outcome_in_ram_with_demote(ev).0
+    }
+
+    fn apply_outcome_in_ram_with_demote(
+        &self,
+        ev: &EnrollmentOutcomeEvent,
+    ) -> (Option<RevertOutcome>, bool) {
+        let catalog = self.catalog.load();
+        if ev.term_id != catalog.term_id {
+            return (None, false);
         }
+        let demoted = self.observe_external_epoch(&catalog, ev.engine_epoch, "kafka_outcome");
         let lag_secs = (Utc::now() - ev.processed_at).num_milliseconds().max(0) as f64 / 1000.0;
         metrics::histogram!("unieee_engine_kafka_outcome_lag_seconds").record(lag_secs);
-        match ev.status {
+        let outcome = match ev.status {
             EnrollmentOutcomeStatus::Confirmed => {
                 metrics::counter!(
                     "unieee_engine_kafka_outcomes_consumed_total",
@@ -1738,13 +1843,18 @@ impl EnrollmentEngine {
                 ev.to_revert_event()
                     .map(|revert| self.apply_revert_in_ram(&revert))
             }
-        }
+        };
+        (outcome, demoted)
     }
 
     /// Consume a durable `EnrollmentOutcomeEvent` from Kafka (`unieee.enrollment.outcomes`).
-    /// Updates both ACTIVE and STANDBY RAM state and performs best-effort Redis revert dedup write.
+    /// Updates both ACTIVE and STANDBY RAM state, triggers instant self-demotion on higher epoch,
+    /// and performs best-effort Redis revert dedup write.
     pub async fn apply_outcome_event(&self, ev: &EnrollmentOutcomeEvent) -> Option<RevertOutcome> {
-        let outcome = self.apply_outcome_in_ram(ev);
+        let (outcome, demoted) = self.apply_outcome_in_ram_with_demote(ev);
+        if demoted {
+            let _ = self.drain_in_flight(self.runtime_opts.drain_timeout).await;
+        }
         if outcome == Some(RevertOutcome::Applied) {
             if let Err(err) = self.revert_dedup.mark_reverted(ev.event_id, 86_400).await {
                 warn!(
@@ -1968,26 +2078,33 @@ impl EnrollmentEngine {
             ),
             EnrollmentDeltaEvent::GateControl(ev) => (
                 "gate_control",
-                match self.apply_gate_control(ev) {
-                    Ok(()) => DeltaOutcome::Applied,
+                match self.apply_gate_control_inner(ev, "kafka_delta_gate_control") {
+                    Ok(_) => DeltaOutcome::Applied,
                     Err(RuleErrorCode::StaleEpoch) => DeltaOutcome::DuplicateOrStale,
                     Err(_) => DeltaOutcome::WrongTerm,
                 },
             ),
         };
-        let outcome_label = match outcome {
-            DeltaOutcome::Applied => "applied",
-            DeltaOutcome::DuplicateOrStale => "duplicate_or_stale",
-            DeltaOutcome::WrongTerm => "wrong_term",
-            DeltaOutcome::TargetNotFound => "not_found",
-        };
-        metrics::counter!(
-            "unieee_engine_kafka_deltas_consumed_total",
-            "delta_type" => delta_type,
-            "outcome" => outcome_label
-        )
-        .increment(1);
+        record_delta_metric(delta_type, outcome);
         outcome
+    }
+
+    pub async fn apply_delta_event_async(&self, delta: &EnrollmentDeltaEvent) -> DeltaOutcome {
+        if let EnrollmentDeltaEvent::GateControl(ev) = delta {
+            let outcome = match self.apply_gate_control_inner(ev, "kafka_delta_gate_control") {
+                Ok(demoted) => {
+                    if ev.gate_state == GateState::Draining || demoted {
+                        let _ = self.drain_in_flight(self.runtime_opts.drain_timeout).await;
+                    }
+                    DeltaOutcome::Applied
+                }
+                Err(RuleErrorCode::StaleEpoch) => DeltaOutcome::DuplicateOrStale,
+                Err(_) => DeltaOutcome::WrongTerm,
+            };
+            record_delta_metric("gate_control", outcome);
+            return outcome;
+        }
+        self.apply_delta_event(delta)
     }
 
     fn advance_epoch_if_higher(&self, catalog: &TermCatalog, target_epoch: u64) {
@@ -1999,7 +2116,52 @@ impl EnrollmentEngine {
         }
     }
 
-    pub fn apply_gate_control(&self, gate: &GateControlEvent) -> Result<(), RuleErrorCode> {
+    fn observe_external_epoch(
+        &self,
+        catalog: &TermCatalog,
+        target_epoch: u64,
+        source: &'static str,
+    ) -> bool {
+        let prev = self.epoch.fetch_max(target_epoch, Ordering::AcqRel);
+        if target_epoch <= prev {
+            return false;
+        }
+        // Demote ACTIVE -> STANDBY BEFORE updating seat slot epochs so any concurrent
+        // in-flight reserve/drop observing the new slot epoch MUST see role == STANDBY
+        // on its SeqCst role check and abort rather than emit a zombie command with N+1.
+        let demoted = self
+            .role
+            .compare_exchange(
+                NodeRole::Active as u8,
+                NodeRole::Standby as u8,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_ok();
+        for slot in catalog.seat_table.as_slice() {
+            let _ = slot.advance_epoch(target_epoch);
+        }
+        if demoted {
+            warn!(
+                previous_epoch = prev,
+                new_epoch = target_epoch,
+                source,
+                "superseded by higher engine epoch; self-demoting to STANDBY"
+            );
+            metrics::counter!(
+                "unieee_engine_self_demotions_total",
+                "source" => source
+            )
+            .increment(1);
+        }
+        demoted
+    }
+
+    fn apply_gate_control_inner(
+        &self,
+        gate: &GateControlEvent,
+        source: &'static str,
+    ) -> Result<bool, RuleErrorCode> {
         let catalog = self.catalog.load();
         if gate.term_id != catalog.term_id {
             return Err(RuleErrorCode::NoActiveWindow);
@@ -2008,7 +2170,7 @@ impl EnrollmentEngine {
         if gate.epoch < current_epoch {
             return Err(RuleErrorCode::StaleEpoch);
         }
-        self.advance_epoch_if_higher(&catalog, gate.epoch);
+        let demoted = self.observe_external_epoch(&catalog, gate.epoch, source);
         self.gate_state
             .store(encode_gate_state(gate.gate_state), Ordering::SeqCst);
 
@@ -2028,7 +2190,12 @@ impl EnrollmentEngine {
                 active_window_id: gate.active_window_id,
             })
         });
-        Ok(())
+        Ok(demoted)
+    }
+
+    pub fn apply_gate_control(&self, gate: &GateControlEvent) -> Result<(), RuleErrorCode> {
+        self.apply_gate_control_inner(gate, "gate_control")
+            .map(|_| ())
     }
 
     pub async fn apply_gate_control_and_drain(
@@ -2036,8 +2203,8 @@ impl EnrollmentEngine {
         gate: &GateControlEvent,
         timeout: Duration,
     ) -> Result<bool, RuleErrorCode> {
-        self.apply_gate_control(gate)?;
-        if gate.gate_state == GateState::Draining {
+        let demoted = self.apply_gate_control_inner(gate, "gate_control")?;
+        if gate.gate_state == GateState::Draining || demoted {
             Ok(self.drain_in_flight(timeout).await)
         } else {
             Ok(true)
@@ -2052,6 +2219,101 @@ impl EnrollmentEngine {
         }
         self.role.store(NodeRole::Active as u8, Ordering::SeqCst);
         next_epoch
+    }
+
+    pub async fn promote_with_catchup(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<PromoteReport, EngineError> {
+        let _promote_guard = self.promote_lock.lock().await;
+        let readiness = self.readiness();
+        if readiness != EngineReadiness::Ready {
+            return Err(EngineError::NotReady(readiness));
+        }
+
+        let mut caught_up_events = 0usize;
+        let mut catchup_timed_out = false;
+
+        // Phase 1: Catch up lagging Kafka commands/outcomes/deltas to HWM while still STANDBY.
+        if self.role() == NodeRole::Standby {
+            if let Some(catchup) = &self.promote_catchup {
+                let term_id = self.term_id();
+                let timeout = self.runtime_opts.promote_catchup_timeout;
+                match tokio::time::timeout(
+                    timeout,
+                    catchup.catch_up_to_high_watermark(term_id, timeout),
+                )
+                .await
+                {
+                    Ok(Ok(batch)) => {
+                        caught_up_events = self.apply_kafka_replay_batch(batch);
+                        metrics::counter!(
+                            "unieee_engine_promote_catchup_events_total",
+                            "outcome" => "ok"
+                        )
+                        .increment(caught_up_events as u64);
+                    }
+                    Ok(Err(err)) => {
+                        warn!(
+                            term_id = %term_id,
+                            error = %err,
+                            "standby Kafka catch-up failed during promote; proceeding to ACTIVE promotion"
+                        );
+                        metrics::counter!(
+                            "unieee_engine_promote_catchup_events_total",
+                            "outcome" => "error"
+                        )
+                        .increment(1);
+                    }
+                    Err(_) => {
+                        catchup_timed_out = true;
+                        warn!(
+                            term_id = %term_id,
+                            timeout_ms = timeout.as_millis() as u64,
+                            "standby Kafka catch-up timed out during promote; proceeding to ACTIVE promotion"
+                        );
+                        metrics::counter!(
+                            "unieee_engine_promote_catchup_events_total",
+                            "outcome" => "timeout"
+                        )
+                        .increment(1);
+                    }
+                }
+            }
+        }
+
+        // Phase 2: Bump epoch = N + 1, switch role = ACTIVE, and broadcast fencing GateControlEvent.
+        let next_epoch = self.promote_to_active();
+        let mut fencing_event_published = false;
+        if let Some(publisher) = &self.gate_control_publisher {
+            let fencing_event = GateControlEvent::new(
+                self.term_id(),
+                self.gate_state(),
+                self.active_window_id(),
+                next_epoch,
+                now,
+            );
+            match publisher.publish_gate_control(&fencing_event).await {
+                Ok(()) => {
+                    fencing_event_published = true;
+                }
+                Err(err) => {
+                    warn!(
+                        epoch = next_epoch,
+                        error = %err,
+                        "failed broadcasting fencing GateControlEvent after promotion"
+                    );
+                }
+            }
+        }
+
+        Ok(PromoteReport {
+            role: self.role(),
+            epoch: next_epoch,
+            caught_up_events,
+            catchup_timed_out,
+            fencing_event_published,
+        })
     }
 
     pub fn demote_to_standby(&self) {
@@ -2605,6 +2867,21 @@ const fn map_event_type_to_action(event_type: EnrollmentEventType) -> Enrollment
         EnrollmentEventType::Retake => EnrollmentAction::Retake,
         EnrollmentEventType::Improve => EnrollmentAction::Improve,
     }
+}
+
+fn record_delta_metric(delta_type: &'static str, outcome: DeltaOutcome) {
+    let outcome_label = match outcome {
+        DeltaOutcome::Applied => "applied",
+        DeltaOutcome::DuplicateOrStale => "duplicate_or_stale",
+        DeltaOutcome::WrongTerm => "wrong_term",
+        DeltaOutcome::TargetNotFound => "not_found",
+    };
+    metrics::counter!(
+        "unieee_engine_kafka_deltas_consumed_total",
+        "delta_type" => delta_type,
+        "outcome" => outcome_label
+    )
+    .increment(1);
 }
 
 pub fn spawn_state_sweeper(

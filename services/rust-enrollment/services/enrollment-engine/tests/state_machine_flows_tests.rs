@@ -607,6 +607,7 @@ async fn hot_delta_sync_and_multi_window_gate_control_work_24x7_with_epoch_fenci
     let mut dataset = make_dataset(term_id, vec![sec], Vec::new(), vec![student], now);
     dataset.policy = policy;
     dataset.active_window_id = Some(win1_id);
+    dataset.engine_epoch = 2;
     let (engine, _, _) = make_ready_engine(dataset, NodeRole::Active);
 
     // 1. Section full first
@@ -997,7 +998,7 @@ async fn covers_remaining_rule_error_branches_and_idempotent_replays() {
             term_id,
             GateState::Closed,
             None,
-            engine.epoch() + 1,
+            engine.epoch(),
             now,
         ))
         .unwrap();
@@ -1337,14 +1338,8 @@ async fn covers_remaining_rule_error_branches_and_idempotent_replays() {
         GateState::Closed,
         GateState::Open,
     ] {
-        eng3.apply_gate_control(&GateControlEvent::new(
-            term_id,
-            gs,
-            None,
-            eng3.epoch() + 1,
-            now,
-        ))
-        .unwrap();
+        eng3.apply_gate_control(&GateControlEvent::new(term_id, gs, None, eng3.epoch(), now))
+            .unwrap();
         assert_eq!(eng3.gate_state(), gs);
     }
 
