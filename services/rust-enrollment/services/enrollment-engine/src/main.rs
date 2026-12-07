@@ -6,18 +6,19 @@
 use anyhow::Context;
 use enrollment_engine::adapters::jwks_http::ReqwestJwksFetcher;
 use enrollment_engine::adapters::kafka::{
-    spawn_delta_and_standby_consumer, RdkafkaCommandPublisher, RdkafkaReplayAdapter,
+    spawn_delta_and_standby_consumer_with_tracker, KafkaOffsetTracker, RdkafkaCommandPublisher,
+    RdkafkaPromoteCatchUpAdapter, RdkafkaReplayAdapter,
 };
 use enrollment_engine::adapters::postgres::PgPreloadAndReplayAdapter;
 use enrollment_engine::adapters::redis_io::{
-    connect_redis_backend, spawn_pubsub_listener, RedisEventStatusReader, RedisRevertDedupStore,
-    RedisTentativeSink,
+    connect_redis_backend, spawn_pubsub_listener, RedisEventStatusReader,
+    RedisGateControlPublisher, RedisRevertDedupStore, RedisTentativeSink,
 };
 use enrollment_engine::config::EngineConfig;
 use enrollment_engine::core::{
     spawn_coalescer, spawn_rate_limit_sweeper, spawn_state_sweeper, EngineRateLimiter,
-    EnrollmentEngine, EventStatusCacheReader, EventStatusFallbackStore, OidcJwtVerifier,
-    SnapshotStore,
+    EnrollmentEngine, EventStatusCacheReader, EventStatusFallbackStore, GateControlPublisher,
+    OidcJwtVerifier, PromoteCatchUpSource, SnapshotStore,
 };
 use enrollment_engine::http::build_router_with_cors;
 use enrollment_engine::http::handlers::AppState;
@@ -63,6 +64,15 @@ async fn main() -> anyhow::Result<()> {
         4096,
     );
 
+    let offset_tracker = Arc::new(KafkaOffsetTracker::new());
+    let promote_catchup = Arc::new(RdkafkaPromoteCatchUpAdapter::new(
+        cfg.kafka_brokers.clone(),
+        cfg.kafka_group_id.clone(),
+        Arc::clone(&offset_tracker),
+    )) as Arc<dyn PromoteCatchUpSource>;
+    let gate_control_publisher = Arc::new(RedisGateControlPublisher::new(redis_backend.clone()))
+        as Arc<dyn GateControlPublisher>;
+
     let engine = Arc::new(
         EnrollmentEngine::with_options(
             cfg.node_role,
@@ -71,7 +81,8 @@ async fn main() -> anyhow::Result<()> {
             revert_dedup,
             cfg.to_runtime_options(),
         )
-        .with_status_fallbacks(Some(event_status_cache), Some(event_status_pg)),
+        .with_status_fallbacks(Some(event_status_cache), Some(event_status_pg))
+        .with_promote_hooks(Some(promote_catchup), Some(gate_control_publisher)),
     );
 
     let jwks_fetcher = Arc::new(
@@ -118,16 +129,18 @@ async fn main() -> anyhow::Result<()> {
                     ?report,
                     "enrollment-engine bootstrap completed; launching live Redis/Kafka listeners; /readyz=200"
                 );
+                offset_tracker.seed(&report.kafka_resume_offsets);
                 let pubsub_handle = spawn_pubsub_listener(
                     redis_backend,
                     Arc::clone(&engine_bootstrap),
                     supervisor_shutdown.clone(),
                 );
-                let kafka_handle = spawn_delta_and_standby_consumer(
+                let kafka_handle = spawn_delta_and_standby_consumer_with_tracker(
                     kafka_brokers,
                     kafka_group_id,
                     report.kafka_resume_offsets.clone(),
                     Arc::clone(&engine_bootstrap),
+                    Some(Arc::clone(&offset_tracker)),
                     supervisor_shutdown.clone(),
                 );
                 let _ = supervisor_shutdown.changed().await;
