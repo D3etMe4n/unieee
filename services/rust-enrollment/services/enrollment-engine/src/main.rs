@@ -25,7 +25,7 @@ use enrollment_engine::http::handlers::AppState;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -115,16 +115,19 @@ async fn main() -> anyhow::Result<()> {
     let mut supervisor_shutdown = shutdown_rx.clone();
     let supervisor_handle = tokio::spawn(async move {
         match engine_bootstrap
-            .bootstrap_or_recover(
+            .bootstrap_or_recover_with_retry(
                 &snapshot_store,
                 &pg_adapter,
                 &kafka_replay,
                 &pg_adapter,
                 bootstrap_opts,
+                Duration::from_secs(1),
+                Duration::from_secs(5),
+                &mut supervisor_shutdown,
             )
             .await
         {
-            Ok(report) => {
+            Some(report) => {
                 info!(
                     ?report,
                     "enrollment-engine bootstrap completed; launching live Redis/Kafka listeners; /readyz=200"
@@ -147,8 +150,8 @@ async fn main() -> anyhow::Result<()> {
                 let _ = pubsub_handle.await;
                 let _ = kafka_handle.await;
             }
-            Err(err) => {
-                error!(error = %err, "enrollment-engine bootstrap failed; keeping /readyz=503")
+            None => {
+                info!("enrollment-engine bootstrap cancelled by shutdown before readiness");
             }
         }
     });
