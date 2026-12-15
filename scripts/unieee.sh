@@ -23,7 +23,7 @@ Usage:
 Commands:
   up [options]                          Start core stack (optionally with hot-path, monitoring & TLS mode)
      --demo                             Start core + frontend + hot-path + SSE with idempotent demo seed & AI config
-     --hot-path                         Include Kafka & Hot Path registration cluster
+     --hot-path                         Include Kafka & Hot Path registration cluster (automatic with --demo)
      --monitoring                       Include Prometheus, Grafana & internal metrics exporters
      --build                            Rebuild service images before starting containers
      --tls-mode <mode>                  Edge/TLS mode: custom (default) | letsencrypt | cloudflared
@@ -253,17 +253,22 @@ cmd_up() {
         export UNIEEE_MONITORING_ENABLED="true"
     fi
 
+    local compose_profile="$profile"
     if [ "$demo_flag" = true ]; then
         export UNIEEE_DEMO_ENABLED="true"
         load_demo_ai_env
+        if [ "$compose_profile" = "hot-path" ]; then
+            log_info "--demo automatically prepares and starts the hot-path cluster after demo seeding; starting core stack first..."
+            compose_profile="core"
+        fi
     fi
 
-    log_info "Starting unieee stack (runtime=$CTR_RUNTIME, profile=$profile, demo=$demo_flag, monitoring=${UNIEEE_MONITORING_ENABLED:-false}, tls_mode=$tls_mode)..."
+    log_info "Starting unieee stack (runtime=$CTR_RUNTIME, profile=$compose_profile, demo=$demo_flag, monitoring=${UNIEEE_MONITORING_ENABLED:-false}, tls_mode=$tls_mode)..."
     local -a compose_up_args=(up -d --wait --remove-orphans)
     if [ "$build_flag" = true ]; then
         compose_up_args+=(--build)
     fi
-    run_compose_with_tls "$profile" "$tls_mode" "$cf_submode" "${compose_up_args[@]}"
+    run_compose_with_tls "$compose_profile" "$tls_mode" "$cf_submode" "${compose_up_args[@]}"
 
     if [ "$tls_mode" = "letsencrypt" ]; then
         reload_reverse_proxy
