@@ -719,6 +719,61 @@ impl EnrollmentEngine {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub async fn bootstrap_or_recover_with_retry(
+        &self,
+        snapshot_store: &SnapshotStore,
+        preload_source: &dyn PreloadSource,
+        kafka_replay: &dyn KafkaReplaySource,
+        fallback_log: &dyn FallbackEventLogSource,
+        opts: BootstrapOptions,
+        initial_backoff: Duration,
+        max_backoff: Duration,
+        shutdown_rx: &mut watch::Receiver<bool>,
+    ) -> Option<BootstrapReport> {
+        let mut backoff = initial_backoff.max(Duration::from_millis(50));
+        let max_backoff = max_backoff.max(backoff);
+        let mut attempt = 0u64;
+
+        loop {
+            if *shutdown_rx.borrow() {
+                return None;
+            }
+            attempt = attempt.saturating_add(1);
+            match self
+                .bootstrap_or_recover(
+                    snapshot_store,
+                    preload_source,
+                    kafka_replay,
+                    fallback_log,
+                    opts.clone(),
+                )
+                .await
+            {
+                Ok(report) => return Some(report),
+                Err(err) => {
+                    let retry_in_ms = u64::try_from(backoff.as_millis()).unwrap_or(u64::MAX);
+                    warn!(
+                        attempt,
+                        retry_in_ms,
+                        error = %err,
+                        "enrollment-engine bootstrap failed; keeping /readyz=503 and retrying"
+                    );
+                }
+            }
+
+            tokio::select! {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        return None;
+                    }
+                }
+                () = tokio::time::sleep(backoff) => {}
+            }
+            backoff = backoff.saturating_mul(2).min(max_backoff);
+        }
+    }
+
     pub async fn replay_from_fallback_log(
         &self,
         fallback_log: &dyn FallbackEventLogSource,

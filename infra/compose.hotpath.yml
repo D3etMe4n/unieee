@@ -64,6 +64,8 @@ services:
     container_name: unieee-enrollment-engine-active
     restart: unless-stopped
     depends_on:
+      core-java:
+        condition: service_healthy
       pgbouncer:
         condition: service_healthy
       redis-master:
@@ -122,6 +124,8 @@ services:
     container_name: unieee-enrollment-engine-standby
     restart: unless-stopped
     depends_on:
+      core-java:
+        condition: service_healthy
       pgbouncer:
         condition: service_healthy
       redis-master:
@@ -180,6 +184,8 @@ services:
     container_name: unieee-enrollment-writer
     restart: unless-stopped
     depends_on:
+      core-java:
+        condition: service_healthy
       pgbouncer:
         condition: service_healthy
       redis-master:
