@@ -49,6 +49,7 @@ pub struct EngineConfig {
     pub status_pg_lookup_concurrency: usize,
     pub status_negative_cache_ttl_secs: u64,
     pub drain_timeout_ms: u64,
+    pub promote_catchup_timeout_ms: u64,
     pub rate_limit_enabled: bool,
     pub rate_limit_write_capacity: u32,
     pub rate_limit_write_refill_milli_per_sec: u64,
@@ -220,6 +221,12 @@ impl EngineConfig {
         )?;
         let drain_timeout_ms =
             parse_u64_min(non_empty("DRAIN_TIMEOUT_MS"), "DRAIN_TIMEOUT_MS", 5000, 100)?;
+        let promote_catchup_timeout_ms = parse_u64_min(
+            non_empty("PROMOTE_CATCHUP_TIMEOUT_MS"),
+            "PROMOTE_CATCHUP_TIMEOUT_MS",
+            1000,
+            10,
+        )?;
         let rate_limit_enabled =
             parse_bool_or(non_empty("RATE_LIMIT_ENABLED"), "RATE_LIMIT_ENABLED", true)?;
         let rate_limit_write_capacity = parse_u32_min(
@@ -329,6 +336,7 @@ impl EngineConfig {
             status_pg_lookup_concurrency,
             status_negative_cache_ttl_secs,
             drain_timeout_ms,
+            promote_catchup_timeout_ms,
             rate_limit_enabled,
             rate_limit_write_capacity,
             rate_limit_write_refill_milli_per_sec,
@@ -389,6 +397,7 @@ impl EngineConfig {
             status_negative_cache_ttl: Duration::from_secs(self.status_negative_cache_ttl_secs),
             status_negative_cache_max_entries: 65_536,
             drain_timeout: Duration::from_millis(self.drain_timeout_ms),
+            promote_catchup_timeout: Duration::from_millis(self.promote_catchup_timeout_ms),
         }
     }
 

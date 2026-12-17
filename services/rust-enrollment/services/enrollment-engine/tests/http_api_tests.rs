@@ -4,8 +4,8 @@ use axum::body::Body;
 use axum::http::{header, Method, Request, StatusCode};
 use chrono::Utc;
 use common::{
-    make_dataset, make_section, make_student, MockCommandPublisher, MockJwksFetcher,
-    MockRevertDedupStore, RsaTestKeypair,
+    make_dataset, make_section, make_student, MockCommandPublisher, MockGateControlPublisher,
+    MockJwksFetcher, MockPromoteCatchUpSource, MockRevertDedupStore, RsaTestKeypair,
 };
 use enrollment_engine::adapters::kafka::{
     build_consumer_config, build_producer_config, decode_and_apply_kafka_message,
@@ -23,8 +23,9 @@ use enrollment_engine::adapters::redis_io::{
 use enrollment_engine::config::{ConfigError, EngineConfig};
 use enrollment_engine::core::{
     spawn_rate_limit_sweeper, CommandPublisher, EngineRateLimitConfig, EngineRateLimiter,
-    EngineReadiness, EnrollmentEngine, NodeRole, OidcJwtVerifier, OidcVerifierConfig,
-    RevertDedupStore, SeatTentativeCoalescerHandle, TentativeSeatSink,
+    EngineReadiness, EngineRuntimeOptions, EnrollmentEngine, GateControlPublisher, NodeRole,
+    OidcJwtVerifier, OidcVerifierConfig, PromoteCatchUpSource, RevertDedupStore,
+    SeatTentativeCoalescerHandle, TentativeSeatSink,
 };
 use enrollment_engine::http::cors::CorsConfig;
 use enrollment_engine::http::dto::{
@@ -3107,6 +3108,250 @@ async fn http_cors_handles_preflight_actual_errors_disabled_mode_and_config_vali
         EngineConfig::from_lookup(|k| bad_max_age.get(k).cloned()),
         Err(ConfigError::InvalidValue {
             key: "CORS_MAX_AGE_SECS",
+            ..
+        })
+    ));
+}
+
+#[tokio::test]
+async fn internal_demote_auth_guard_drain_and_promote_response_contract() {
+    let now = Utc::now();
+    let term_id = TermId::new_v4();
+    let c1 = CourseId::new_v4();
+    let s1_id = StudentId::new_v4();
+    let s2_id = StudentId::new_v4();
+
+    let sec = make_section(term_id, 810, c1, "CS810", 3, 5, 0, 1, 1, 2);
+    let dataset = make_dataset(
+        term_id,
+        vec![sec],
+        Vec::new(),
+        vec![
+            make_student(s1_id, "SV01", Some("sub-s1"), "K24", "CSE"),
+            make_student(s2_id, "SV02", Some("sub-s2"), "K24", "CSE"),
+        ],
+        now,
+    );
+
+    let keypair = RsaTestKeypair::generate("demote-k1");
+    let fetcher = Arc::new(MockJwksFetcher::with_ok(
+        serde_json::json!({ "keys": [keypair.jwk_json] }).to_string(),
+    ));
+    let verifier = Arc::new(OidcJwtVerifier::new(
+        fetcher,
+        OidcVerifierConfig {
+            issuers: vec!["https://idp.test".to_owned()],
+            audience: Some("unieee-web".to_owned()),
+            cache_ttl_secs: 30,
+            max_cached_tokens_per_shard: 64,
+        },
+    ));
+    let exp = now.timestamp() + 300;
+    let tok_s1 = keypair.sign_jwt(
+        "sub-s1",
+        "https://idp.test",
+        "unieee-web",
+        exp,
+        &["STUDENT"],
+        None,
+    );
+    let tok_s2 = keypair.sign_jwt(
+        "sub-s2",
+        "https://idp.test",
+        "unieee-web",
+        exp,
+        &["STUDENT"],
+        None,
+    );
+
+    let cmd_pub = Arc::new(MockCommandPublisher::default());
+    let catchup = Arc::new(MockPromoteCatchUpSource::default());
+    let gate_pub = Arc::new(MockGateControlPublisher::default());
+    let engine = Arc::new(
+        EnrollmentEngine::with_options(
+            NodeRole::Standby,
+            Arc::clone(&cmd_pub) as Arc<dyn CommandPublisher>,
+            SeatTentativeCoalescerHandle::disconnected(),
+            Arc::new(MockRevertDedupStore::default()) as Arc<dyn RevertDedupStore>,
+            EngineRuntimeOptions {
+                drain_timeout: std::time::Duration::from_secs(2),
+                ..Default::default()
+            },
+        )
+        .with_promote_hooks(
+            Some(Arc::clone(&catchup) as Arc<dyn PromoteCatchUpSource>),
+            Some(Arc::clone(&gate_pub) as Arc<dyn GateControlPublisher>),
+        ),
+    );
+    engine
+        .hydrate_from_dataset(dataset, NodeRole::Standby)
+        .unwrap();
+    engine.set_readiness(EngineReadiness::Ready);
+
+    {
+        let mut batch = catchup.batch.lock().await;
+        batch.commands.push(EnrollmentCommandEvent::new(
+            unieee_domain::EventId::new_v7(),
+            term_id,
+            s1_id,
+            SectionId::new(810),
+            c1,
+            EnrollmentAction::Register,
+            1,
+            now,
+        ));
+    }
+
+    let app = build_router(AppState {
+        engine: Arc::clone(&engine),
+        verifier,
+        rate_limiter: Arc::new(EngineRateLimiter::default()),
+        internal_ops_token: Some("ops-secret".to_owned()),
+    });
+
+    // Promote returns detailed 2-phase report
+    let prom_resp = app
+        .clone()
+        .oneshot(
+            Request::post("/internal/promote")
+                .header("x-internal-ops-token", "ops-secret")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(prom_resp.status(), StatusCode::OK);
+    let prom_json: serde_json::Value =
+        serde_json::from_slice(&prom_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(prom_json["role"], "ACTIVE");
+    assert_eq!(prom_json["epoch"], 2);
+    assert_eq!(prom_json["caughtUpEvents"], 1);
+    assert_eq!(prom_json["catchupTimedOut"], false);
+    assert_eq!(prom_json["fencingEventPublished"], true);
+
+    // /internal/demote requires valid x-internal-ops-token
+    let missing_tok = app
+        .clone()
+        .oneshot(
+            Request::post("/internal/demote")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_problem_detail(
+        missing_tok,
+        StatusCode::FORBIDDEN,
+        "FORBIDDEN",
+        "/internal/demote",
+    )
+    .await;
+
+    let bad_tok = app
+        .clone()
+        .oneshot(
+            Request::post("/internal/demote")
+                .header("x-internal-ops-token", "wrong")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_problem_detail(
+        bad_tok,
+        StatusCode::FORBIDDEN,
+        "FORBIDDEN",
+        "/internal/demote",
+    )
+    .await;
+
+    // Pause an in-flight register(s2) while POST /internal/demote runs -> drains & returns STANDBY
+    cmd_pub
+        .pause_next
+        .store(true, std::sync::atomic::Ordering::Release);
+    let entered = cmd_pub.pause_entered.notified();
+    let app_reg = app.clone();
+    let reg_handle = tokio::spawn(async move {
+        app_reg
+            .oneshot(
+                Request::post("/api/v1/enrollments/register")
+                    .header(header::AUTHORIZATION, format!("Bearer {tok_s2}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"sectionId":810}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    });
+    entered.await;
+
+    let app_demote = app.clone();
+    let demote_handle = tokio::spawn(async move {
+        app_demote
+            .oneshot(
+                Request::post("/internal/demote")
+                    .header("x-internal-ops-token", "ops-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    assert_eq!(engine.role(), NodeRole::Standby);
+
+    cmd_pub.pause_release.notify_waiters();
+    assert_eq!(reg_handle.await.unwrap().status(), StatusCode::ACCEPTED);
+
+    let demote_resp = demote_handle.await.unwrap();
+    assert_eq!(demote_resp.status(), StatusCode::OK);
+    let demote_json: serde_json::Value =
+        serde_json::from_slice(&demote_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(demote_json["role"], "STANDBY");
+    assert_eq!(demote_json["epoch"], 2);
+    assert_eq!(demote_json["drained"], true);
+    assert_eq!(engine.in_flight_count(), 0);
+
+    // Subsequent register after demote fails with 503 NODE_STANDBY
+    let post_demote = app
+        .oneshot(
+            Request::post("/api/v1/enrollments/register")
+                .header(header::AUTHORIZATION, format!("Bearer {tok_s1}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"sectionId":810}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_problem_detail(
+        post_demote,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "NODE_STANDBY",
+        "/api/v1/enrollments/register",
+    )
+    .await;
+
+    // PROMOTE_CATCHUP_TIMEOUT_MS config parsing and lower bound validation
+    let mut cfg_env = HashMap::new();
+    cfg_env.insert(
+        "DATABASE_URL",
+        "postgres://u:p@pgbouncer:6432/unieee".to_owned(),
+    );
+    cfg_env.insert("OIDC_JWKS_URI", "http://keycloak:8080/certs".to_owned());
+    cfg_env.insert("PROMOTE_CATCHUP_TIMEOUT_MS", "1500".to_owned());
+    let cfg = EngineConfig::from_lookup(|k| cfg_env.get(k).cloned()).unwrap();
+    assert_eq!(cfg.promote_catchup_timeout_ms, 1500);
+    assert_eq!(
+        cfg.to_runtime_options().promote_catchup_timeout,
+        std::time::Duration::from_millis(1500)
+    );
+
+    cfg_env.insert("PROMOTE_CATCHUP_TIMEOUT_MS", "5".to_owned());
+    assert!(matches!(
+        EngineConfig::from_lookup(|k| cfg_env.get(k).cloned()),
+        Err(ConfigError::InvalidValue {
+            key: "PROMOTE_CATCHUP_TIMEOUT_MS",
             ..
         })
     ));

@@ -1,9 +1,11 @@
 use crate::core::models::{EventStatusRecord, PreloadDataset, ReplayEventRecord};
 use async_trait::async_trait;
+use std::time::Duration;
 use thiserror::Error;
 use unieee_domain::{EventId, TermId};
 use unieee_events::{
-    EnrollmentCommandEvent, EnrollmentDeltaEvent, EnrollmentOutcomeEvent, SeatTentativeEvent,
+    EnrollmentCommandEvent, EnrollmentDeltaEvent, EnrollmentOutcomeEvent, GateControlEvent,
+    SeatTentativeEvent,
 };
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -93,4 +95,18 @@ pub trait EventStatusFallbackStore: Send + Sync {
         &self,
         event_id: EventId,
     ) -> Result<Option<ReplayEventRecord>, String>;
+}
+
+#[async_trait]
+pub trait PromoteCatchUpSource: Send + Sync {
+    async fn catch_up_to_high_watermark(
+        &self,
+        term_id: TermId,
+        timeout: Duration,
+    ) -> Result<KafkaReplayBatch, String>;
+}
+
+#[async_trait]
+pub trait GateControlPublisher: Send + Sync {
+    async fn publish_gate_control(&self, event: &GateControlEvent) -> Result<(), String>;
 }

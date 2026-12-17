@@ -9,9 +9,9 @@ use axum::middleware;
 use axum::routing::{get, post};
 use axum::Router;
 use handlers::{
-    drop_handler, fallback_method_not_allowed, fallback_not_found, get_my_enrollments_handler,
-    get_seats_handler, get_status_handler, healthz, preload_summary_handler, promote_handler,
-    readyz, register_handler, AppState,
+    demote_handler, drop_handler, fallback_method_not_allowed, fallback_not_found,
+    get_my_enrollments_handler, get_seats_handler, get_status_handler, healthz,
+    preload_summary_handler, promote_handler, readyz, register_handler, AppState,
 };
 
 pub fn build_router(state: AppState) -> Router {
@@ -33,6 +33,7 @@ pub fn build_router_with_cors(state: AppState, cors: &CorsConfig) -> Router {
             get(get_status_handler),
         )
         .route("/internal/promote", post(promote_handler))
+        .route("/internal/demote", post(demote_handler))
         .route("/internal/preload-summary", get(preload_summary_handler))
         .fallback(fallback_not_found)
         .method_not_allowed_fallback(fallback_method_not_allowed)

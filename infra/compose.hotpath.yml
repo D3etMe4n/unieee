@@ -64,6 +64,8 @@ services:
     container_name: unieee-enrollment-engine-active
     restart: unless-stopped
     depends_on:
+      core-java:
+        condition: service_healthy
       pgbouncer:
         condition: service_healthy
       redis-master:
@@ -93,6 +95,7 @@ services:
       JWT_CACHE_TTL_SECS: ${JWT_CACHE_TTL_SECS:-30}
       JWKS_REFRESH_INTERVAL_SECS: ${JWKS_REFRESH_INTERVAL_SECS:-300}
       COALESCE_WINDOW_MS: ${COALESCE_WINDOW_MS:-50}
+      PROMOTE_CATCHUP_TIMEOUT_MS: ${PROMOTE_CATCHUP_TIMEOUT_MS:-1000}
       SNAPSHOT_DIR: /var/lib/unieee/snapshots
       REPLAY_BATCH_SIZE: ${REPLAY_BATCH_SIZE:-5000}
       REPLAY_THROTTLE_MS: ${REPLAY_THROTTLE_MS:-30}
@@ -121,6 +124,8 @@ services:
     container_name: unieee-enrollment-engine-standby
     restart: unless-stopped
     depends_on:
+      core-java:
+        condition: service_healthy
       pgbouncer:
         condition: service_healthy
       redis-master:
@@ -150,6 +155,7 @@ services:
       JWT_CACHE_TTL_SECS: ${JWT_CACHE_TTL_SECS:-30}
       JWKS_REFRESH_INTERVAL_SECS: ${JWKS_REFRESH_INTERVAL_SECS:-300}
       COALESCE_WINDOW_MS: ${COALESCE_WINDOW_MS:-50}
+      PROMOTE_CATCHUP_TIMEOUT_MS: ${PROMOTE_CATCHUP_TIMEOUT_MS:-1000}
       SNAPSHOT_DIR: /var/lib/unieee/snapshots
       REPLAY_BATCH_SIZE: ${REPLAY_BATCH_SIZE:-5000}
       REPLAY_THROTTLE_MS: ${REPLAY_THROTTLE_MS:-30}
@@ -178,6 +184,8 @@ services:
     container_name: unieee-enrollment-writer
     restart: unless-stopped
     depends_on:
+      core-java:
+        condition: service_healthy
       pgbouncer:
         condition: service_healthy
       redis-master:

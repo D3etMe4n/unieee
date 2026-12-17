@@ -6,25 +6,26 @@
 use anyhow::Context;
 use enrollment_engine::adapters::jwks_http::ReqwestJwksFetcher;
 use enrollment_engine::adapters::kafka::{
-    spawn_delta_and_standby_consumer, RdkafkaCommandPublisher, RdkafkaReplayAdapter,
+    spawn_delta_and_standby_consumer_with_tracker, KafkaOffsetTracker, RdkafkaCommandPublisher,
+    RdkafkaPromoteCatchUpAdapter, RdkafkaReplayAdapter,
 };
 use enrollment_engine::adapters::postgres::PgPreloadAndReplayAdapter;
 use enrollment_engine::adapters::redis_io::{
-    connect_redis_backend, spawn_pubsub_listener, RedisEventStatusReader, RedisRevertDedupStore,
-    RedisTentativeSink,
+    connect_redis_backend, spawn_pubsub_listener, RedisEventStatusReader,
+    RedisGateControlPublisher, RedisRevertDedupStore, RedisTentativeSink,
 };
 use enrollment_engine::config::EngineConfig;
 use enrollment_engine::core::{
     spawn_coalescer, spawn_rate_limit_sweeper, spawn_state_sweeper, EngineRateLimiter,
-    EnrollmentEngine, EventStatusCacheReader, EventStatusFallbackStore, OidcJwtVerifier,
-    SnapshotStore,
+    EnrollmentEngine, EventStatusCacheReader, EventStatusFallbackStore, GateControlPublisher,
+    OidcJwtVerifier, PromoteCatchUpSource, SnapshotStore,
 };
 use enrollment_engine::http::build_router_with_cors;
 use enrollment_engine::http::handlers::AppState;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -63,6 +64,15 @@ async fn main() -> anyhow::Result<()> {
         4096,
     );
 
+    let offset_tracker = Arc::new(KafkaOffsetTracker::new());
+    let promote_catchup = Arc::new(RdkafkaPromoteCatchUpAdapter::new(
+        cfg.kafka_brokers.clone(),
+        cfg.kafka_group_id.clone(),
+        Arc::clone(&offset_tracker),
+    )) as Arc<dyn PromoteCatchUpSource>;
+    let gate_control_publisher = Arc::new(RedisGateControlPublisher::new(redis_backend.clone()))
+        as Arc<dyn GateControlPublisher>;
+
     let engine = Arc::new(
         EnrollmentEngine::with_options(
             cfg.node_role,
@@ -71,7 +81,8 @@ async fn main() -> anyhow::Result<()> {
             revert_dedup,
             cfg.to_runtime_options(),
         )
-        .with_status_fallbacks(Some(event_status_cache), Some(event_status_pg)),
+        .with_status_fallbacks(Some(event_status_cache), Some(event_status_pg))
+        .with_promote_hooks(Some(promote_catchup), Some(gate_control_publisher)),
     );
 
     let jwks_fetcher = Arc::new(
@@ -104,38 +115,43 @@ async fn main() -> anyhow::Result<()> {
     let mut supervisor_shutdown = shutdown_rx.clone();
     let supervisor_handle = tokio::spawn(async move {
         match engine_bootstrap
-            .bootstrap_or_recover(
+            .bootstrap_or_recover_with_retry(
                 &snapshot_store,
                 &pg_adapter,
                 &kafka_replay,
                 &pg_adapter,
                 bootstrap_opts,
+                Duration::from_secs(1),
+                Duration::from_secs(5),
+                &mut supervisor_shutdown,
             )
             .await
         {
-            Ok(report) => {
+            Some(report) => {
                 info!(
                     ?report,
                     "enrollment-engine bootstrap completed; launching live Redis/Kafka listeners; /readyz=200"
                 );
+                offset_tracker.seed(&report.kafka_resume_offsets);
                 let pubsub_handle = spawn_pubsub_listener(
                     redis_backend,
                     Arc::clone(&engine_bootstrap),
                     supervisor_shutdown.clone(),
                 );
-                let kafka_handle = spawn_delta_and_standby_consumer(
+                let kafka_handle = spawn_delta_and_standby_consumer_with_tracker(
                     kafka_brokers,
                     kafka_group_id,
                     report.kafka_resume_offsets.clone(),
                     Arc::clone(&engine_bootstrap),
+                    Some(Arc::clone(&offset_tracker)),
                     supervisor_shutdown.clone(),
                 );
                 let _ = supervisor_shutdown.changed().await;
                 let _ = pubsub_handle.await;
                 let _ = kafka_handle.await;
             }
-            Err(err) => {
-                error!(error = %err, "enrollment-engine bootstrap failed; keeping /readyz=503")
+            None => {
+                info!("enrollment-engine bootstrap cancelled by shutdown before readiness");
             }
         }
     });

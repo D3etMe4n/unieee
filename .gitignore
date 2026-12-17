@@ -1,6 +1,14 @@
 # Local-only docs & agent instructions (DO NOT REMOVE)
 docs/
 AGENTS.md
+.demo-api-key
+.api-contract.local.md
+
+# Frontend (React / Vite / TypeScript)
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+frontend/*.tsbuildinfo
 
 # Java / Gradle / Kotlin
 .gradle/

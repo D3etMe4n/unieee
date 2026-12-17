@@ -204,6 +204,22 @@ check_health() {
         failures=$((failures + 1))
     fi
 
+    # 9b. Frontend SPA Container & Reverse Proxy Root Route
+    if container_running "unieee-frontend" && \
+       "$CTR_CLI" exec unieee-frontend wget -qO- http://127.0.0.1/healthz 2>/dev/null | grep -qx "OK"; then
+        local fe_code
+        fe_code=$(curl -sk -o /dev/null -w "%{http_code}" "https://127.0.0.1:${https_port}/" 2>/dev/null || true)
+        if [ "$fe_code" = "200" ]; then
+            log_ok "frontend: /healthz OK & Reverse Proxy / returns HTTP 200"
+        else
+            log_err "frontend: Reverse Proxy / expected HTTP 200, got '$fe_code'"
+            failures=$((failures + 1))
+        fi
+    else
+        log_err "frontend: health check FAILED"
+        failures=$((failures + 1))
+    fi
+
     # 10. Rust Hot Path services (Phases 7-9)
     local engine_svc engine_ready_body engine_role engine_gate
     for engine_svc in unieee-enrollment-engine-active unieee-enrollment-engine-standby; do

@@ -13,13 +13,14 @@ pub use models::{
     ActiveEnrollment, BootstrapOptions, BootstrapReport, BootstrapSourceKind,
     CoursePrerequisiteEdge, DeltaOutcome, EngineError, EngineReadiness, EngineRuntimeOptions,
     EnrollmentAccepted, EventStatusRecord, NodeRole, PreloadDataset, PreloadSummarySnapshot,
-    ReplayEventRecord, RevertOutcome, SectionMeta, SectionSeatView, StudentCourseAttempt,
-    StudentEnrollmentItemView, StudentEnrollmentsView, StudentState, SweepReport,
+    PromoteReport, ReplayEventRecord, RevertOutcome, SectionMeta, SectionSeatView,
+    StudentCourseAttempt, StudentEnrollmentItemView, StudentEnrollmentsView, StudentState,
+    SweepReport,
 };
 pub use ports::{
     CommandPublisher, EventStatusCacheReader, EventStatusFallbackStore, FallbackEventLogSource,
-    JwksFetcher, KafkaPartitionOffset, KafkaReplayBatch, KafkaReplaySource, PreloadSource,
-    PublishError, RevertDedupStore, TentativeSeatSink,
+    GateControlPublisher, JwksFetcher, KafkaPartitionOffset, KafkaReplayBatch, KafkaReplaySource,
+    PreloadSource, PromoteCatchUpSource, PublishError, RevertDedupStore, TentativeSeatSink,
 };
 pub use rate_limit::{spawn_rate_limit_sweeper, EngineRateLimitConfig, EngineRateLimiter};
 pub use snapshot::{DiskSnapshotMeta, LoadedDiskSnapshot, SnapshotError, SnapshotStore};
