@@ -18,7 +18,7 @@ Trước khi kích hoạt cụm Rust Hot Path cho một đợt đăng ký:
 2. Đã tạo và kích hoạt `EnrollmentPolicy` cho học kỳ (`POST /api/v1/admin/policies/{policyId}/activate`).
 3. Đã tạo ít nhất một đợt đăng ký `RegistrationWindow` (`POST /api/v1/admin/windows`) và lưu lại UUID.
 4. Cấu hình biến vận hành trong `.env` (hoặc truyền `--admin-token <JWT>`):
-   - `INTERNAL_OPS_TOKEN`: token bí mật bảo vệ `POST /internal/promote` và `GET /internal/preload-summary` qua header `x-internal-ops-token` (tùy chọn ở local dev khi để trống, bắt buộc khi triển khai ngoài local).
+   - `INTERNAL_OPS_TOKEN`: token bí mật bảo vệ `POST /internal/promote`, `POST /internal/demote` và `GET /internal/preload-summary` qua header `x-internal-ops-token` (tùy chọn ở local dev khi để trống, bắt buộc khi triển khai ngoài local).
    - `UNIEEE_OPS_ADMIN_USER` / `UNIEEE_OPS_ADMIN_PASSWORD`: tài khoản `ACADEMIC_ADMIN` để CLI tự xin JWT khi không truyền `--admin-token`.
 
 ---
@@ -193,9 +193,9 @@ Module `ai_advisor` (`POST /api/v1/ai/advisor/chat`) hỗ trợ hai chế độ 
 ## 4. High Availability, Active–Standby Failover & Phục hồi
 
 - **Reverse Proxy Tách Đọc/Ghi & Active–Standby Failover ([20-enrollment-healthcheck.sh](../../infra/reverse-proxy/20-enrollment-healthcheck.sh)):**
-  - Thăm dò `http://<primary>:8081/readyz` và `http://<secondary>:8081/readyz` mỗi `1s`, cập nhật cả `$enrollment_primary` và `$enrollment_read_upstream` trong `/tmp/enrollment-primary.conf` trước khi chạy `nginx -s reload`.
+  - Thăm dò `http://<primary>:8081/readyz` và `http://<secondary>:8081/readyz` mỗi `1s` (rút ngắn khoảng chờ xác nhận xuống `0.5s` sau lần lỗi đầu tiên khi Standby đang khỏe), bọc mọi lệnh `wget` bằng BusyBox `timeout -s KILL` (`1s` cho `/readyz`, `3s` cho `/internal/promote`, `2s` cho `/internal/demote`) để chặn tình trạng treo tra cứu DNS (`getaddrinfo`) khi container chính đã dừng.
   - **Trạng thái Khỏe mạnh:** Luồng ghi (`POST/DELETE`) đi vào `$enrollment_primary` (`ACTIVE`), còn các endpoint đọc từ RAM (`GET /api/v1/enrollments/seats`, `GET /api/v1/enrollments/me`, `GET /api/v1/enrollments/status/{eventId}`) được tách sang `$enrollment_read_upstream` (`STANDBY`). Hai node luôn đồng bộ qua Kafka `unieee.enrollment.outcomes` và `unieee.enrollment.deltas`.
-  - **Trạng thái Degraded / Failover:** Sau **2 lần lỗi liên tiếp** trên node chính, Nginx gọi `POST /internal/promote` lên Standby khỏe mạnh (tăng fencing `epoch`) và trỏ cả `$enrollment_primary` lẫn `$enrollment_read_upstream` về node `ACTIVE` còn sống (tránh timeout node chết và tránh đọc node đang `SYNCING` với `/readyz = 503`). Route `GET /api/v1/enrollments/seats` được bọc Nginx `seats_cache` (`1s`, `proxy_cache_lock on`) để bảo vệ node sống duy nhất.
+  - **Trạng thái Degraded / Failover & Chống Split-Brain theo `epoch`:** Sau **2 lần lỗi liên tiếp** trên node chính, Nginx gọi `POST /internal/promote` lên Standby khỏe mạnh (tăng fencing `epoch` sau pha bắt kịp Kafka 2 pha), gọi bất đồng bộ `POST /internal/demote` tới node chính cũ và trỏ cả `$enrollment_primary` lẫn `$enrollment_read_upstream` về node `ACTIVE` còn sống (tránh đọc node đang `SYNCING` với `/readyz = 503`). Nếu phát hiện cả hai node cùng `ACTIVE`, Nginx giữ node có `epoch` cao hơn làm primary, hạ cấp node `epoch` thấp qua `POST /internal/demote` và reload ngay; `enrollment-writer` cũng cưỡng chế epoch fencing theo đúng thứ tự Kafka. Route `GET /api/v1/enrollments/seats` được bọc Nginx `seats_cache` (`1s`, `proxy_cache_lock on`) để bảo vệ node sống duy nhất.
   - **Chặn Auto-Failback:** Nginx giữ nguyên quyền ghi trên node `ACTIVE` đã được thăng cấp kể cả sau khi node cũ sống lại; ngay khi node cũ replay xong và `/readyz = 200` ở vai trò `STANDBY`, Nginx tự động tách lại `$enrollment_read_upstream` sang `STANDBY`.
 - **Phục hồi Từ Disk Snapshot Không Truy vấn PostgreSQL:**
   - Sau preload, engine ghi snapshot ra local volume (`SNAPSHOT_DIR=/var/lib/unieee/snapshots` kèm SHA-256 và `checkpoint_seq`).

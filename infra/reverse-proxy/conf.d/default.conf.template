@@ -48,6 +48,18 @@ server {
     listen 8088;
     server_name _;
 
+    # Trust CF-Connecting-IP ONLY on this internal listener and ONLY from private
+    # container subnets where cloudflared runs; never enable on :443.
+    # Direct internal callers without CF-Connecting-IP (e.g., --internal-http k6)
+    # transparently fall back to their peer container IP.
+    set_real_ip_from 10.0.0.0/8;
+    set_real_ip_from 172.16.0.0/12;
+    set_real_ip_from 192.168.0.0/16;
+    set_real_ip_from fc00::/7;
+    set_real_ip_from fe80::/10;
+    real_ip_header CF-Connecting-IP;
+    real_ip_recursive off;
+
     resolver ${NGINX_DNS_RESOLVER} valid=10s ipv6=off;
 
     add_header X-Content-Type-Options nosniff always;

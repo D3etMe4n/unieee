@@ -17,12 +17,14 @@
 - **Warm / Cold Path — Spring Boot 4.1.3 Modular Monolith (`services/core-java/` `v1.2.0`):**
   - Tổ chức thành 4 Bounded Contexts (`catalog`, `account`, `registration`, `ai_advisor`) trên shared kernel `common` với cô lập schema PostgreSQL theo ngữ cảnh (`V001`–`V005`).
   - Quản lý học vụ, khảo sát nguyện vọng, Policy Engine đa trường, cấp tài khoản Keycloak, admin override (khóa ghi khi `REGISTRATION_OPEN`), Redis read-through cache, Hot Delta Sync, CORS cấu hình linh hoạt (`/api/**`) và Trợ lý AI xếp lịch chỉ đọc (Spring AI).
-- **Hot Path — Cụm dịch vụ Rust (`services/rust-enrollment/` `v1.2.0`):**
-  - `enrollment-engine`: Giữ slot sĩ số trên RAM (`#[repr(align(64))]`) và kiểm tra trùng lịch Bitmask 20 tuần `O(1)`, xác thực JWT cục bộ, rate limiting Token Bucket theo sinh viên, CORS cấu hình theo origin allowlist, đẩy lệnh sang Kafka và Active–Standby failover với disk snapshot + Kafka replay.
-  - `enrollment-writer`: Gom micro-batch Kafka không xung đột ghi vào PostgreSQL qua PgBouncer (`UNNEST` + `CHECK`), ghi kết quả bền vững (`unieee.enrollment.outcomes`) và cập nhật Redis cache/Pub/Sub.
+- **Hot Path — Cụm dịch vụ Rust (`services/rust-enrollment/` `v1.2.2`):**
+  - `enrollment-engine`: Giữ slot sĩ số trên RAM (`#[repr(align(64))]`) và kiểm tra trùng lịch Bitmask 20 tuần `O(1)`, xác thực JWT cục bộ, rate limiting Token Bucket theo sinh viên, CORS cấu hình theo origin allowlist, đẩy lệnh sang Kafka và Active–Standby failover với disk snapshot, bắt kịp Kafka 2 pha và chống split-brain theo `epoch` (`/internal/demote`).
+  - `enrollment-writer`: Gom micro-batch Kafka không xung đột ghi vào PostgreSQL qua PgBouncer (`UNNEST` + `CHECK`), epoch fencing theo thứ tự Kafka, ghi kết quả bền vững (`unieee.enrollment.outcomes`) và cập nhật Redis cache/Pub/Sub.
   - `sse-gateway`: Phát trực tiếp (SSE fan-out) biến động sĩ số (`/api/v1/sse/sections`) và kết quả cá nhân (`/api/v1/sse/me`), hỗ trợ cấu hình CORS theo origin allowlist.
+- **Giao diện Web (`frontend/` `v0.1.0`):**
+  - Cổng thông tin React 19 + TypeScript + Vite 6 theo vai trò (`STUDENT`, `LECTURER`, `ACADEMIC_ADMIN`) hỗ trợ đăng nhập OIDC PKCE, SSE thời gian thực, giao diện Trợ lý AI và chế độ `./scripts/unieee.sh up --demo` tự seed dữ liệu.
 - **Dữ liệu, Biên & Vận hành (`infra/`, `scripts/`):**
-  - PostgreSQL 17 (Source of Truth), Apache Kafka 3.9 (KRaft), Redis 7.4 HA (Read Cache & Pub/Sub), Keycloak 26.1 (OIDC/JWT), Nginx 1.27 (TLS, caching, Active–Standby failover), tùy chọn Prometheus + Grafana, điều phối qua [`scripts/unieee.sh`](./scripts/unieee.sh) (Podman/Docker Compose, không dùng Kubernetes).
+  - PostgreSQL 17 (Source of Truth), Apache Kafka 3.9 (KRaft), Redis 7.4 HA (Read Cache & Pub/Sub), Keycloak 26.1 (OIDC/JWT), Nginx 1.27 (TLS, caching, trích xuất IP thực Cloudflare Tunnel qua `CF-Connecting-IP` chỉ trên `:8088`, dò Active–Standby failover có giới hạn tổng thời gian), tùy chọn Prometheus + Grafana, điều phối qua [`scripts/unieee.sh`](./scripts/unieee.sh) (Podman/Docker Compose, không dùng Kubernetes).
 
 Xem sơ đồ kiến trúc, ranh giới module và thiết kế CSDL chi tiết tại [Kiến trúc Hệ thống & Thiết kế CSDL](./guides/vi/architecture.md).
 
@@ -42,6 +44,7 @@ Xem sơ đồ kiến trúc, ranh giới module và thiết kế CSDL chi tiết 
 | :--- | :--- |
 | Core Monolith & AI | Java 25 (Virtual Threads), Spring Boot 4.1.3, Spring Modulith 2.1.2, Spring AI 2.0.3, JPA, Flyway, MapStruct |
 | Hot Path Services | Rust, Axum 0.8, Tokio, SQLx 0.8, `rdkafka` (`enrollment-engine`, `enrollment-writer`, `sse-gateway`) |
+| Giao diện Web | React 19, TypeScript, Vite 6, React Router 7, Vitest |
 | Database & Pooling | PostgreSQL 17 (`CHECK` constraints + Event Sourcing), PgBouncer |
 | Cache & Pub/Sub | Redis 7.4 HA (1 Master + 2 Replicas + 3 Sentinels, AOF/RDB) |
 | Event Streaming | Apache Kafka 3.9 (KRaft) |
@@ -64,6 +67,7 @@ Xem sơ đồ kiến trúc, ranh giới module và thiết kế CSDL chi tiết 
 Xem [Hướng dẫn Khởi chạy & Vận hành Cục bộ](./guides/vi/getting-started.md) để nạp chứng chỉ PEM riêng, cấp Let's Encrypt chính thức và cấu hình Cloudflare Named Tunnel.
 
 ```bash
+./scripts/unieee.sh up --demo                                        # Bật core + frontend + hot-path kèm dữ liệu demo tự động
 ./scripts/unieee.sh up --monitoring                                  # Bật core + Prometheus (:9090) & Grafana (:3000) nội bộ
 ./scripts/unieee.sh prepare-registration --term 2026-FALL            # Xuất Policy Snapshot, bật hot-path, làm ấm Redis, kiểm tra checksum
 ./scripts/unieee.sh open-registration --term 2026-FALL --window <UUID> # Mở đợt đăng ký (chạy lại với UUID mới để chuyển đợt 24/7)
@@ -103,10 +107,11 @@ Xem hướng dẫn `curl` cho sinh viên, cấu hình LLM cho Trợ lý AI và k
 
 ```text
 unieee/
+├── frontend/                # Cổng thông tin React 19 + TypeScript + Vite 6 v0.1.0
 ├── guides/                  # Tài liệu công khai song ngữ (EN & VI)
 ├── services/
 │   ├── core-java/           # Spring Boot 4.1.3 Modular Monolith v1.2.0
-│   └── rust-enrollment/     # Rust Cargo Workspace v1.2.0 (crates/ + services/)
+│   └── rust-enrollment/     # Rust Cargo Workspace v1.2.2 (crates/ + services/)
 ├── infra/                   # Compose stacks, Nginx, Keycloak, PgBouncer, Redis HA, monitoring
 ├── scripts/                 # CLI điều khiển vòng đời unieee.sh và helpers
 └── tests/
