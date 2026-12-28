@@ -1,0 +1,45 @@
+:root {
+  /* Color Palette — "Sổ cái Học vụ & Bảng điều phối Tín chỉ" */
+  --bg-canvas: #F5F7FA;
+  --bg-surface: #FFFFFF;
+  --bg-subtle: #EEF2F6;
+
+  --ink-primary: #0F2942;
+  --ink-secondary: #475569;
+  --ink-muted: #64748B;
+
+  --border-hairline: #CBD5E1;
+  --border-strong: #94A3B8;
+
+  --accent-primary: #1D4ED8;
+  --accent-primary-hover: #1E40AF;
+  --accent-primary-soft: #DBEAFE;
+
+  --signal-confirmed-ink: #0F766E;
+  --signal-confirmed-bg: #CCFBF1;
+  --signal-reserved-ink: #B45309;
+  --signal-reserved-bg: #FEF3C7;
+  --signal-danger-ink: #B91C1C;
+  --signal-danger-bg: #FEE2E2;
+
+  /* Typography */
+  --font-sans: 'Inter', 'Segoe UI', system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace;
+
+  /* Radii & Spacing */
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+  --space-1: 0.25rem;
+  --space-2: 0.5rem;
+  --space-3: 0.75rem;
+  --space-4: 1rem;
+  --space-5: 1.25rem;
+  --space-6: 1.5rem;
+  --space-8: 2rem;
+
+  /* Layout */
+  --topbar-height: 56px;
+  --sidebar-width: 232px;
+  --workspace-max-width: 1380px;
+}

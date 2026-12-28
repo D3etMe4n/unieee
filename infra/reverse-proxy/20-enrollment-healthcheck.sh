@@ -29,9 +29,18 @@ probe_readyz() {
 promote_node() {
     host="$1"
     if [ -n "${INTERNAL_OPS_TOKEN:-}" ]; then
-        wget -T 2 -qO- --post-data="" --header="x-internal-ops-token: ${INTERNAL_OPS_TOKEN}" "http://${host}:8081/internal/promote" 2>/dev/null || true
+        wget -T 3 -qO- --post-data="" --header="x-internal-ops-token: ${INTERNAL_OPS_TOKEN}" "http://${host}:8081/internal/promote" 2>/dev/null || true
     else
-        wget -T 2 -qO- --post-data="" "http://${host}:8081/internal/promote" 2>/dev/null || true
+        wget -T 3 -qO- --post-data="" "http://${host}:8081/internal/promote" 2>/dev/null || true
+    fi
+}
+
+demote_node() {
+    host="$1"
+    if [ -n "${INTERNAL_OPS_TOKEN:-}" ]; then
+        wget -T 2 -qO- --post-data="" --header="x-internal-ops-token: ${INTERNAL_OPS_TOKEN}" "http://${host}:8081/internal/demote" 2>/dev/null || true
+    else
+        wget -T 2 -qO- --post-data="" "http://${host}:8081/internal/demote" 2>/dev/null || true
     fi
 }
 
@@ -46,6 +55,15 @@ extract_role_json() {
         echo "STANDBY"
     else
         echo "UNKNOWN"
+    fi
+}
+
+extract_epoch_json() {
+    val=$(printf "%s" "$1" | tr -d '\n\r' | sed -n 's/.*"epoch"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' | head -n 1)
+    if [ -n "$val" ]; then
+        printf "%s\n" "$val"
+    else
+        echo "0"
     fi
 }
 
@@ -89,8 +107,28 @@ write_upstream_conf "enrollment-engine-active" "enrollment-engine-standby" "enro
 
         p_role=$(extract_role_json "$p_json")
         s_role=$(extract_role_json "$s_json")
+        p_epoch=$(extract_epoch_json "$p_json")
+        s_epoch=$(extract_epoch_json "$s_json")
+        force_reload=false
 
-        if [ "$p_ready" = "true" ] && [ "$p_role" = "ACTIVE" ]; then
+        if [ "$p_ready" = "true" ] && [ "$p_role" = "ACTIVE" ] && [ "$s_ready" = "true" ] && [ "$s_role" = "ACTIVE" ]; then
+            # Split-brain / handover window: keep higher-epoch node as primary, demote lower-epoch node.
+            if [ "$s_epoch" -gt "$p_epoch" ]; then
+                tmp_host="$current_primary"
+                current_primary="$current_secondary"
+                current_secondary="$tmp_host"
+            fi
+            demote_resp=$(demote_node "$current_secondary")
+            s_role=$(extract_role_json "$demote_resp")
+            if [ "$s_role" != "STANDBY" ]; then
+                s_role="UNKNOWN"
+                s_ready=false
+            fi
+            p_ready=true
+            p_role="ACTIVE"
+            primary_fails=0
+            force_reload=true
+        elif [ "$p_ready" = "true" ] && [ "$p_role" = "ACTIVE" ]; then
             # Current primary is healthy & ACTIVE: hold pin, never auto-failback to recovered standby.
             primary_fails=0
         elif [ "$p_ready" = "true" ] && [ "$p_role" = "STANDBY" ] && [ "$s_ready" = "true" ] && [ "$s_role" = "ACTIVE" ]; then
@@ -113,9 +151,10 @@ write_upstream_conf "enrollment-engine-active" "enrollment-engine-standby" "enro
                     s_role=$(extract_role_json "$prom_resp")
                 fi
                 if [ "$s_role" = "ACTIVE" ]; then
-                    tmp_host="$current_primary"
+                    old_primary="$current_primary"
                     current_primary="$current_secondary"
-                    current_secondary="$tmp_host"
+                    current_secondary="$old_primary"
+                    demote_node "$old_primary" >/dev/null 2>&1 &
                     p_ready=true
                     s_ready=false
                     p_role="ACTIVE"
@@ -135,7 +174,8 @@ write_upstream_conf "enrollment-engine-active" "enrollment-engine-standby" "enro
             desired_read="$current_primary"
         fi
 
-        if [ "$current_primary" != "$last_written_primary" ] || \
+        if [ "$force_reload" = "true" ] || \
+           [ "$current_primary" != "$last_written_primary" ] || \
            [ "$current_secondary" != "$last_written_secondary" ] || \
            [ "$desired_read" != "$last_written_read" ]; then
             write_upstream_conf "$current_primary" "$current_secondary" "$desired_read"

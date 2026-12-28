@@ -81,6 +81,17 @@ pub struct ReadinessResponse {
 pub struct PromoteResponse {
     pub role: &'static str,
     pub epoch: u64,
+    pub caught_up_events: usize,
+    pub catchup_timed_out: bool,
+    pub fencing_event_published: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DemoteResponse {
+    pub role: &'static str,
+    pub epoch: u64,
+    pub drained: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

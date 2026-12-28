@@ -7,10 +7,10 @@ use common::{
 };
 use enrollment_engine::core::{
     BootstrapOptions, BootstrapSourceKind, CommandPublisher, EngineError, EngineReadiness,
-    EnrollmentEngine, NodeRole, ReplayEventRecord, RevertDedupStore, SeatTentativeCoalescerHandle,
-    SnapshotError, SnapshotStore,
+    EnrollmentEngine, NodeRole, PreloadDataset, PreloadSource, ReplayEventRecord, RevertDedupStore,
+    SeatTentativeCoalescerHandle, SnapshotError, SnapshotStore,
 };
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::tempdir;
@@ -567,4 +567,255 @@ async fn kafka_replay_handles_revert_gate_control_and_zero_gap_resume_offsets() 
     );
     assert_eq!(engine.gate_state(), GateState::Paused);
     assert!(engine.try_export_preload_dataset(now).is_ok());
+}
+
+#[tokio::test]
+async fn fresh_postgres_preload_without_disk_snapshot_forces_standby_when_term_active_or_failed_over(
+) {
+    let now = Utc::now();
+    let term_id = TermId::new_v4();
+    let c1 = CourseId::new_v4();
+    let sid = StudentId::new_v4();
+
+    // Case A: Snapshot absent AND dataset.engine_epoch > 1 (failover already occurred)
+    let dir_a = tempdir().unwrap();
+    let store_a = SnapshotStore::new(dir_a.path());
+    let mut ds_a = make_dataset(
+        term_id,
+        vec![make_section(term_id, 61, c1, "CS61", 3, 10, 0, 1, 1, 2)],
+        Vec::new(),
+        vec![make_student(sid, "S61", Some("sub-61"), "K24", "CSE")],
+        now,
+    );
+    ds_a.engine_epoch = 2;
+
+    let eng_a = EnrollmentEngine::new_awaiting_preload(
+        NodeRole::Active,
+        Arc::new(MockCommandPublisher::default()) as Arc<dyn CommandPublisher>,
+        SeatTentativeCoalescerHandle::disconnected(),
+        Arc::new(MockRevertDedupStore::default()) as Arc<dyn RevertDedupStore>,
+    );
+    let rep_a = eng_a
+        .bootstrap_or_recover(
+            &store_a,
+            &MockPreloadSource::new(ds_a),
+            &MockKafkaReplaySource::default(),
+            &MockFallbackEventLogSource::default(),
+            BootstrapOptions {
+                term_id: Some(term_id),
+                term_code: None,
+                configured_role: NodeRole::Active,
+                rejoin_as_standby_on_recovery: true,
+                replay_batch_size: 5000,
+                replay_throttle: Duration::ZERO,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(rep_a.source, BootstrapSourceKind::FreshPostgresPreload);
+    assert_eq!(rep_a.final_role, NodeRole::Standby);
+    assert_eq!(eng_a.role(), NodeRole::Standby);
+    assert_eq!(eng_a.epoch(), 2);
+
+    // Case B: Snapshot absent, dataset.engine_epoch == 1, but Kafka tail has replayed events > 0
+    let dir_b = tempdir().unwrap();
+    let store_b = SnapshotStore::new(dir_b.path());
+    let ds_b = make_dataset(
+        term_id,
+        vec![make_section(term_id, 62, c1, "CS62", 3, 10, 0, 1, 1, 2)],
+        Vec::new(),
+        vec![make_student(sid, "S62", Some("sub-62"), "K24", "CSE")],
+        now - ChronoDuration::minutes(1),
+    );
+    let kafka_b = MockKafkaReplaySource::default();
+    kafka_b
+        .batch
+        .lock()
+        .await
+        .commands
+        .push(EnrollmentCommandEvent::new(
+            EventId::new_v7(),
+            term_id,
+            sid,
+            SectionId::new(62),
+            c1,
+            EnrollmentAction::Register,
+            1,
+            now,
+        ));
+
+    let eng_b = EnrollmentEngine::new_awaiting_preload(
+        NodeRole::Active,
+        Arc::new(MockCommandPublisher::default()) as Arc<dyn CommandPublisher>,
+        SeatTentativeCoalescerHandle::disconnected(),
+        Arc::new(MockRevertDedupStore::default()) as Arc<dyn RevertDedupStore>,
+    );
+    let rep_b = eng_b
+        .bootstrap_or_recover(
+            &store_b,
+            &MockPreloadSource::new(ds_b),
+            &kafka_b,
+            &MockFallbackEventLogSource::default(),
+            BootstrapOptions {
+                term_id: Some(term_id),
+                term_code: None,
+                configured_role: NodeRole::Active,
+                rejoin_as_standby_on_recovery: true,
+                replay_batch_size: 5000,
+                replay_throttle: Duration::ZERO,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(rep_b.source, BootstrapSourceKind::FreshPostgresPreload);
+    assert_eq!(rep_b.replayed_events, 1);
+    assert_eq!(rep_b.final_role, NodeRole::Standby);
+    assert_eq!(eng_b.role(), NodeRole::Standby);
+}
+
+struct FlakyPreloadSource {
+    fail_attempts: usize,
+    calls: Arc<AtomicUsize>,
+    dataset: PreloadDataset,
+}
+
+#[async_trait::async_trait]
+impl PreloadSource for FlakyPreloadSource {
+    async fn load_term_dataset(
+        &self,
+        _term_id: Option<TermId>,
+        _term_code: Option<&str>,
+    ) -> Result<PreloadDataset, String> {
+        let attempt = self.calls.fetch_add(1, Ordering::SeqCst);
+        if attempt < self.fail_attempts {
+            return Err(format!("transient preload failure #{attempt}"));
+        }
+        Ok(self.dataset.clone())
+    }
+}
+
+#[tokio::test]
+async fn bootstrap_retry_recovers_after_transient_preload_errors() {
+    let dir = tempdir().unwrap();
+    let store = SnapshotStore::new(dir.path());
+    let now = Utc::now();
+    let term_id = TermId::new_v4();
+    let c1 = CourseId::new_v4();
+    let sid = StudentId::new_v4();
+
+    let dataset = make_dataset(
+        term_id,
+        vec![make_section(term_id, 71, c1, "CS71", 3, 10, 0, 1, 1, 2)],
+        Vec::new(),
+        vec![make_student(sid, "S71", Some("sub-71"), "K24", "CSE")],
+        now,
+    );
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let preload = FlakyPreloadSource {
+        fail_attempts: 2,
+        calls: Arc::clone(&calls),
+        dataset,
+    };
+    let engine = EnrollmentEngine::new_awaiting_preload(
+        NodeRole::Active,
+        Arc::new(MockCommandPublisher::default()) as Arc<dyn CommandPublisher>,
+        SeatTentativeCoalescerHandle::disconnected(),
+        Arc::new(MockRevertDedupStore::default()) as Arc<dyn RevertDedupStore>,
+    );
+    let (_shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+
+    let report = engine
+        .bootstrap_or_recover_with_retry(
+            &store,
+            &preload,
+            &MockKafkaReplaySource::default(),
+            &MockFallbackEventLogSource::default(),
+            BootstrapOptions {
+                term_id: Some(term_id),
+                term_code: None,
+                configured_role: NodeRole::Active,
+                rejoin_as_standby_on_recovery: true,
+                replay_batch_size: 5000,
+                replay_throttle: Duration::ZERO,
+            },
+            Duration::from_millis(50),
+            Duration::from_millis(100),
+            &mut shutdown_rx,
+        )
+        .await
+        .expect("retry loop should recover after transient errors");
+
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    assert_eq!(report.source, BootstrapSourceKind::FreshPostgresPreload);
+    assert_eq!(report.final_role, NodeRole::Active);
+    assert_eq!(engine.readiness(), EngineReadiness::Ready);
+}
+
+#[tokio::test]
+async fn bootstrap_retry_stops_cleanly_when_shutdown_signaled() {
+    let dir = tempdir().unwrap();
+    let store = SnapshotStore::new(dir.path());
+    let now = Utc::now();
+    let term_id = TermId::new_v4();
+    let c1 = CourseId::new_v4();
+    let sid = StudentId::new_v4();
+
+    let dataset = make_dataset(
+        term_id,
+        vec![make_section(term_id, 72, c1, "CS72", 3, 10, 0, 1, 1, 2)],
+        Vec::new(),
+        vec![make_student(sid, "S72", Some("sub-72"), "K24", "CSE")],
+        now,
+    );
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let preload = Arc::new(FlakyPreloadSource {
+        fail_attempts: usize::MAX,
+        calls: Arc::clone(&calls),
+        dataset,
+    });
+    let engine = Arc::new(EnrollmentEngine::new_awaiting_preload(
+        NodeRole::Active,
+        Arc::new(MockCommandPublisher::default()) as Arc<dyn CommandPublisher>,
+        SeatTentativeCoalescerHandle::disconnected(),
+        Arc::new(MockRevertDedupStore::default()) as Arc<dyn RevertDedupStore>,
+    ));
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+
+    let eng_task = Arc::clone(&engine);
+    let preload_task = Arc::clone(&preload);
+    let handle = tokio::spawn(async move {
+        eng_task
+            .bootstrap_or_recover_with_retry(
+                &store,
+                preload_task.as_ref(),
+                &MockKafkaReplaySource::default(),
+                &MockFallbackEventLogSource::default(),
+                BootstrapOptions {
+                    term_id: Some(term_id),
+                    term_code: None,
+                    configured_role: NodeRole::Active,
+                    rejoin_as_standby_on_recovery: true,
+                    replay_batch_size: 5000,
+                    replay_throttle: Duration::ZERO,
+                },
+                Duration::from_secs(5),
+                Duration::from_secs(10),
+                &mut shutdown_rx,
+            )
+            .await
+    });
+
+    while calls.load(Ordering::SeqCst) < 1 {
+        tokio::task::yield_now().await;
+    }
+    shutdown_tx.send(true).unwrap();
+
+    let result = tokio::time::timeout(Duration::from_secs(2), handle)
+        .await
+        .expect("bootstrap retry should abort promptly on shutdown")
+        .unwrap();
+    assert!(result.is_none());
+    assert_eq!(engine.readiness(), EngineReadiness::Syncing);
 }

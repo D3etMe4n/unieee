@@ -1,7 +1,7 @@
 use crate::config::EngineConfig;
 use crate::core::{
-    EnrollmentEngine, EventStatusCacheReader, EventStatusRecord, RevertDedupStore,
-    TentativeSeatSink,
+    EnrollmentEngine, EventStatusCacheReader, EventStatusRecord, GateControlPublisher,
+    RevertDedupStore, TentativeSeatSink,
 };
 use async_trait::async_trait;
 use futures_util::StreamExt;
@@ -15,7 +15,7 @@ use tracing::warn;
 use unieee_domain::EventId;
 use unieee_events::{
     decode_json, encode_json, event_status_cache_key, revert_dedup_key, EventStatusCachePayload,
-    HotPathPubSubMessage, SeatTentativeEvent, REDIS_CHANNEL_GATE_CONTROL,
+    GateControlEvent, HotPathPubSubMessage, SeatTentativeEvent, REDIS_CHANNEL_GATE_CONTROL,
     REDIS_CHANNEL_SEAT_TENTATIVE,
 };
 
@@ -158,6 +158,31 @@ pub async fn dispatch_pubsub_payload(engine: &EnrollmentEngine, channel: &str, p
         Err(err) => {
             warn!(channel, error = %err, "ignored invalid Redis Pub/Sub payload");
         }
+    }
+}
+
+#[derive(Clone)]
+pub struct RedisGateControlPublisher {
+    backend: RedisBackend,
+}
+
+impl RedisGateControlPublisher {
+    #[must_use]
+    pub const fn new(backend: RedisBackend) -> Self {
+        Self { backend }
+    }
+}
+
+#[async_trait]
+impl GateControlPublisher for RedisGateControlPublisher {
+    async fn publish_gate_control(&self, event: &GateControlEvent) -> Result<(), String> {
+        let payload =
+            encode_json(event).map_err(|e| format!("encode GateControlEvent failed: {e}"))?;
+        let mut conn = self.backend.get_multiplexed_async_connection().await?;
+        conn.publish::<_, _, i64>(REDIS_CHANNEL_GATE_CONTROL, payload)
+            .await
+            .map(|_| ())
+            .map_err(|e| format!("Redis PUBLISH gate_control failed: {e}"))
     }
 }
 

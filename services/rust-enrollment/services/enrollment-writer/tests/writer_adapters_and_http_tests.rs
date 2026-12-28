@@ -14,9 +14,9 @@ use enrollment_writer::adapters::postgres::{
     PgWriterRepository,
 };
 use enrollment_writer::adapters::redis_io::{
-    connect_redis_backend, dispatch_gate_control_payload, parse_sentinel_addrs,
-    serialize_confirmed_events, serialize_revert_events, serialize_section_seats_payload,
-    serialize_term_section_summary, spawn_gate_control_listener, RedisWriterAdapter,
+    connect_redis_backend, parse_sentinel_addrs, serialize_confirmed_events,
+    serialize_revert_events, serialize_section_seats_payload, serialize_term_section_summary,
+    RedisWriterAdapter,
 };
 use enrollment_writer::config::{ConfigError, WriterConfig};
 use enrollment_writer::core::{
@@ -38,13 +38,12 @@ use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 use tower::ServiceExt as _;
 use unieee_domain::{
-    CourseId, EnrollmentAction, EnrollmentEventStatus, EventId, GateState, ProblemDetail,
-    RuleErrorCode, SectionId, StudentId, TermId, APPLICATION_PROBLEM_JSON,
+    CourseId, EnrollmentAction, EnrollmentEventStatus, EventId, ProblemDetail, RuleErrorCode,
+    SectionId, StudentId, TermId, APPLICATION_PROBLEM_JSON,
 };
 use unieee_events::{
     encode_json, DeadLetterEvent, EnrollmentCommandEvent, EnrollmentOutcomeEvent,
-    EnrollmentOutcomeStatus, GateControlEvent, RevertEvent, SeatConfirmedEvent,
-    REDIS_CHANNEL_GATE_CONTROL,
+    EnrollmentOutcomeStatus, RevertEvent, SeatConfirmedEvent,
 };
 use uuid::Uuid;
 
@@ -426,21 +425,12 @@ async fn redis_sentinel_helpers_pipeline_cache_sync_and_gate_listener_work() {
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let gate_json = encode_json(&GateControlEvent::new(
-        term_id,
-        GateState::Open,
-        None,
-        11,
-        now,
-    ))
-    .unwrap();
 
     tokio::spawn(async move {
         loop {
             let Ok((mut sock, _)) = listener.accept().await else {
                 break;
             };
-            let push_payload = gate_json.clone();
             tokio::spawn(async move {
                 let mut tmp = [0u8; 4096];
                 let mut acc = Vec::new();
@@ -460,22 +450,6 @@ async fn redis_sentinel_helpers_pipeline_cache_sync_and_gate_listener_work() {
                             }
                             "PUBLISH" | "EXPIRE" | "HSET" | "DEL" => {
                                 let _ = sock.write_all(b":1\r\n").await;
-                            }
-                            "SUBSCRIBE" => {
-                                for (idx, ch) in args.iter().skip(1).enumerate() {
-                                    let ack = format!(
-                                        "*3\r\n$9\r\nsubscribe\r\n${}\r\n{ch}\r\n:{}\r\n",
-                                        ch.len(),
-                                        idx + 1
-                                    );
-                                    let _ = sock.write_all(ack.as_bytes()).await;
-                                }
-                                let push = format!(
-                                    "*3\r\n$7\r\nmessage\r\n${}\r\n{REDIS_CHANNEL_GATE_CONTROL}\r\n${}\r\n{push_payload}\r\n",
-                                    REDIS_CHANNEL_GATE_CONTROL.len(),
-                                    push_payload.len(),
-                                );
-                                let _ = sock.write_all(push.as_bytes()).await;
                             }
                             _ => {
                                 let _ = sock.write_all(b"+OK\r\n").await;
@@ -541,27 +515,6 @@ async fn redis_sentinel_helpers_pipeline_cache_sync_and_gate_listener_work() {
         .publish_outcomes(&[outcome])
         .await
         .is_err());
-
-    let proc = Arc::new(WriterProcessor::new(
-        Arc::new(StubRepo),
-        Arc::new(StubRedis),
-        Arc::new(StubDlq),
-        Arc::new(StubOutcomes),
-        WriterProcessorConfig::default(),
-    ));
-    dispatch_gate_control_payload(&proc, "bad:channel", "{}");
-
-    let (sd_tx, sd_rx) = tokio::sync::watch::channel(false);
-    let listener_h = spawn_gate_control_listener(backend, Arc::clone(&proc), sd_rx);
-    for _ in 0..40 {
-        if proc.current_epoch(term_id) == 11 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(15)).await;
-    }
-    assert_eq!(proc.current_epoch(term_id), 11);
-    let _ = sd_tx.send(true);
-    let _ = tokio::time::timeout(Duration::from_millis(250), listener_h).await;
 
     // Sentinel fast-fail error path
     let mut s_env = HashMap::new();

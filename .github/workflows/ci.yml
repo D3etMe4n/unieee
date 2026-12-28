@@ -100,9 +100,11 @@ jobs:
       - name: Validate Compose configurations
         run: |
           docker compose --env-file .env.example -f infra/compose.base.yml config --quiet
+          docker compose --env-file .env.example -f infra/compose.base.yml -f infra/compose.demo.yml config --quiet
           docker compose --env-file .env.example -f infra/compose.base.yml -f infra/compose.hotpath.yml config --quiet
           docker compose --env-file .env.example -f infra/compose.base.yml -f infra/compose.monitoring.yml config --quiet
           docker compose --env-file .env.example -f infra/compose.base.yml -f infra/compose.hotpath.yml -f infra/compose.monitoring.yml --profile hot-path config --quiet
+          docker compose --env-file .env.example -f infra/compose.base.yml -f infra/compose.hotpath.yml -f infra/compose.demo.yml -f infra/compose.monitoring.yml --profile hot-path config --quiet
           docker compose --env-file .env.example -f infra/compose.base.yml -f infra/compose.letsencrypt.yml config --quiet
           docker compose --env-file .env.example -f infra/compose.base.yml -f infra/compose.cloudflared.yml --profile cf-quick config --quiet
           docker compose --env-file .env.example -f infra/compose.base.yml -f infra/compose.cloudflared.yml --profile cf-named config --quiet

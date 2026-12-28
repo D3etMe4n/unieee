@@ -17,8 +17,8 @@ use unieee_domain::{
     StudentId, TermId,
 };
 use unieee_events::{
-    EnrollmentCommandEvent, EnrollmentOutcomeEvent, EventStatusCachePayload, GateControlEvent,
-    RevertEvent, SeatConfirmedEvent,
+    EnrollmentCommandEvent, EnrollmentOutcomeEvent, EventStatusCachePayload, RevertEvent,
+    SeatConfirmedEvent,
 };
 
 /// Monotonic per-term fencing tracker rejecting commands from superseded engine epochs.
@@ -135,10 +135,6 @@ impl WriterProcessor {
         let seeded = self.repo.load_term_epochs().await?;
         self.epochs.seed(seeded);
         Ok(())
-    }
-
-    pub fn observe_gate_control(&self, event: &GateControlEvent) {
-        self.epochs.observe(event.term_id, event.epoch);
     }
 
     pub async fn process_kafka_records(
@@ -287,6 +283,7 @@ impl WriterProcessor {
                             .record(fast_started.elapsed().as_secs_f64());
                             report.duplicate_skipped_count += fast.duplicate_skipped;
                             for (dup_cmd, persisted) in &fast.replayed_duplicate_outcomes {
+                                self.epochs.observe(dup_cmd.term_id, persisted.engine_epoch);
                                 report.duplicate_reemitted_count += 1;
                                 let (outcome_ev, maybe_rev) =
                                     persisted_outcome_to_event(dup_cmd, persisted);
@@ -513,6 +510,7 @@ impl WriterProcessor {
                     latest_sections.insert(ev.section_id, snap);
                 }
                 SingleEventOutcome::AlreadyPersisted(persisted) => {
+                    self.epochs.observe(ev.term_id, persisted.engine_epoch);
                     report.duplicate_skipped_count += 1;
                     report.duplicate_reemitted_count += 1;
                     let (outcome_ev, maybe_rev) = persisted_outcome_to_event(ev, &persisted);
@@ -522,6 +520,7 @@ impl WriterProcessor {
                     }
                 }
                 SingleEventOutcome::Rejected(revert_ev) => {
+                    self.epochs.observe(ev.term_id, revert_ev.engine_epoch);
                     outcomes.push(EnrollmentOutcomeEvent::from_revert(&revert_ev));
                     sse_reverts.push(revert_ev.clone());
                     report.reverted_events.push(revert_ev);

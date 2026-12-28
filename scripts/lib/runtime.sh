@@ -4,6 +4,7 @@ CTR_RUNTIME=""
 CTR_CLI=""
 COMPOSE_CMD=()
 UNIEEE_MONITORING_ENABLED="${UNIEEE_MONITORING_ENABLED:-false}"
+UNIEEE_DEMO_ENABLED="${UNIEEE_DEMO_ENABLED:-false}"
 
 detect_runtime() {
     local requested="${1:-}"
@@ -71,6 +72,12 @@ run_compose_with_tls() {
 
     if [ "$profile" = "hot-path" ] || [ "$profile" = "all" ]; then
         files+=(-f "$ROOT_DIR/infra/compose.hotpath.yml")
+    fi
+
+    if [ "${UNIEEE_DEMO_ENABLED:-false}" = "true" ] || [ "$profile" = "all" ]; then
+        if [ -f "$ROOT_DIR/infra/compose.demo.yml" ]; then
+            files+=(-f "$ROOT_DIR/infra/compose.demo.yml")
+        fi
     fi
 
     if [ "${UNIEEE_MONITORING_ENABLED:-false}" = "true" ] || [ "$profile" = "all" ]; then

@@ -6,10 +6,10 @@ use base64::Engine as _;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use enrollment_engine::core::{
     ActiveEnrollment, CommandPublisher, CoursePrerequisiteEdge, EnrollmentEngine,
-    FallbackEventLogSource, JwksFetcher, KafkaReplayBatch, KafkaReplaySource, NodeRole,
-    PreloadDataset, PreloadSource, PublishError, ReplayEventRecord, RevertDedupStore,
-    SeatTentativeCoalescerHandle, SectionMeta, StudentCourseAttempt, StudentState,
-    TentativeSeatSink,
+    FallbackEventLogSource, GateControlPublisher, JwksFetcher, KafkaReplayBatch, KafkaReplaySource,
+    NodeRole, PreloadDataset, PreloadSource, PromoteCatchUpSource, PublishError, ReplayEventRecord,
+    RevertDedupStore, SeatTentativeCoalescerHandle, SectionMeta, StudentCourseAttempt,
+    StudentState, TentativeSeatSink,
 };
 use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
 use p256::pkcs8::EncodePrivateKey as _;
@@ -27,7 +27,7 @@ use unieee_domain::{
     ScheduleBitmask, ScheduleConflictPolicy, SectionId, SectionStatus, StudentId, TermId,
     TuitionHoldPolicy, WindowId, WindowStatus,
 };
-use unieee_events::{EnrollmentCommandEvent, SeatTentativeEvent};
+use unieee_events::{EnrollmentCommandEvent, GateControlEvent, SeatTentativeEvent};
 
 pub const ALL_TWENTY_WEEKS: &str = "11111111111111111111";
 
@@ -214,6 +214,55 @@ impl JwksFetcher for MockJwksFetcher {
             tokio::time::sleep(std::time::Duration::from_millis(self.delay_ms)).await;
         }
         self.body.lock().await.clone()
+    }
+}
+
+#[derive(Default)]
+pub struct MockPromoteCatchUpSource {
+    pub calls: AtomicUsize,
+    pub fail: AtomicBool,
+    pub delay: Mutex<std::time::Duration>,
+    pub batch: Mutex<KafkaReplayBatch>,
+    pub engine_to_inspect: Mutex<Option<Arc<EnrollmentEngine>>>,
+    pub observed_roles: Mutex<Vec<NodeRole>>,
+}
+
+#[async_trait]
+impl PromoteCatchUpSource for MockPromoteCatchUpSource {
+    async fn catch_up_to_high_watermark(
+        &self,
+        _term_id: TermId,
+        _timeout: std::time::Duration,
+    ) -> Result<KafkaReplayBatch, String> {
+        self.calls.fetch_add(1, Ordering::AcqRel);
+        if let Some(eng) = self.engine_to_inspect.lock().await.as_ref() {
+            self.observed_roles.lock().await.push(eng.role());
+        }
+        let delay = *self.delay.lock().await;
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        if self.fail.load(Ordering::Acquire) {
+            return Err("simulated Kafka catch-up error".to_owned());
+        }
+        Ok(self.batch.lock().await.clone())
+    }
+}
+
+#[derive(Default)]
+pub struct MockGateControlPublisher {
+    pub fail: AtomicBool,
+    pub published: Mutex<Vec<GateControlEvent>>,
+}
+
+#[async_trait]
+impl GateControlPublisher for MockGateControlPublisher {
+    async fn publish_gate_control(&self, event: &GateControlEvent) -> Result<(), String> {
+        if self.fail.load(Ordering::Acquire) {
+            return Err("simulated Redis gate publish failure".to_owned());
+        }
+        self.published.lock().await.push(event.clone());
+        Ok(())
     }
 }
 
