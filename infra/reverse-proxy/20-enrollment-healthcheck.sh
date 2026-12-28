@@ -23,24 +23,24 @@ EOF
 
 probe_readyz() {
     host="$1"
-    wget -T 1 -qO- "http://${host}:8081/readyz" 2>/dev/null || true
+    timeout -s KILL 1 wget -T 1 -qO- "http://${host}:8081/readyz" 2>/dev/null || true
 }
 
 promote_node() {
     host="$1"
     if [ -n "${INTERNAL_OPS_TOKEN:-}" ]; then
-        wget -T 3 -qO- --post-data="" --header="x-internal-ops-token: ${INTERNAL_OPS_TOKEN}" "http://${host}:8081/internal/promote" 2>/dev/null || true
+        timeout -s KILL 3 wget -T 3 -qO- --post-data="" --header="x-internal-ops-token: ${INTERNAL_OPS_TOKEN}" "http://${host}:8081/internal/promote" 2>/dev/null || true
     else
-        wget -T 3 -qO- --post-data="" "http://${host}:8081/internal/promote" 2>/dev/null || true
+        timeout -s KILL 3 wget -T 3 -qO- --post-data="" "http://${host}:8081/internal/promote" 2>/dev/null || true
     fi
 }
 
 demote_node() {
     host="$1"
     if [ -n "${INTERNAL_OPS_TOKEN:-}" ]; then
-        wget -T 2 -qO- --post-data="" --header="x-internal-ops-token: ${INTERNAL_OPS_TOKEN}" "http://${host}:8081/internal/demote" 2>/dev/null || true
+        timeout -s KILL 2 wget -T 2 -qO- --post-data="" --header="x-internal-ops-token: ${INTERNAL_OPS_TOKEN}" "http://${host}:8081/internal/demote" 2>/dev/null || true
     else
-        wget -T 2 -qO- --post-data="" "http://${host}:8081/internal/demote" 2>/dev/null || true
+        timeout -s KILL 2 wget -T 2 -qO- --post-data="" "http://${host}:8081/internal/demote" 2>/dev/null || true
     fi
 }
 
@@ -185,6 +185,10 @@ write_upstream_conf "enrollment-engine-active" "enrollment-engine-standby" "enro
             last_written_read="$desired_read"
         fi
 
-        sleep 1
+        if [ "$primary_fails" -eq 1 ] && [ "$s_ready" = "true" ]; then
+            sleep 0.5
+        else
+            sleep 1
+        fi
     done
 ) >/dev/null 2>&1 &
