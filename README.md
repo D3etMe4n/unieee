@@ -17,12 +17,14 @@
 - **Warm / Cold Path — Spring Boot 4.1.3 Modular Monolith (`services/core-java/` `v1.2.0`):**
   - 4 Bounded Contexts (`catalog`, `account`, `registration`, `ai_advisor`) over shared kernel `common` with schema-per-context PostgreSQL isolation (`V001`–`V005`).
   - Handles academic setup, wish surveys, multi-university policy engine, Keycloak provisioning, admin overrides (blocked when `REGISTRATION_OPEN`), Redis read-through caching, Hot Delta Sync, configurable CORS (`/api/**`), and the read-only Spring AI schedule advisor.
-- **Hot Path — Rust Cluster (`services/rust-enrollment/` `v1.2.0`):**
-  - `enrollment-engine`: Lock-free in-memory seat slots (`#[repr(align(64))]`) & 20-week Bitmask schedule checks, local JWT verification, per-student Token Bucket rate limiting, configurable CORS, Kafka command publishing, and Active–Standby failover with disk snapshot + Kafka replay.
-  - `enrollment-writer`: Conflict-free Kafka micro-batch commits to PostgreSQL via PgBouncer (`UNNEST` + `CHECK`), durable outcomes (`unieee.enrollment.outcomes`), and Redis cache/Pub/Sub updates.
+- **Hot Path — Rust Cluster (`services/rust-enrollment/` `v1.2.2`):**
+  - `enrollment-engine`: Lock-free in-memory seat slots (`#[repr(align(64))]`) & 20-week Bitmask schedule checks, local JWT verification, per-student Token Bucket rate limiting, configurable CORS, Kafka command publishing, and Active–Standby failover with disk snapshot, 2-phase standby Kafka catch-up, and anti-split-brain epoch fencing (`/internal/demote`).
+  - `enrollment-writer`: Conflict-free Kafka micro-batch commits to PostgreSQL via PgBouncer (`UNNEST` + `CHECK`), Kafka-order epoch fencing, durable outcomes (`unieee.enrollment.outcomes`), and Redis cache/Pub/Sub updates.
   - `sse-gateway`: Real-time SSE fan-out for live seat counts (`/api/v1/sse/sections`) and personal outcomes (`/api/v1/sse/me`), with configurable CORS.
+- **Web Frontend (`frontend/` `v0.1.0`):**
+  - React 19 + TypeScript + Vite 6 role-based portal (`STUDENT`, `LECTURER`, `ACADEMIC_ADMIN`) with OIDC PKCE auth, live SSE seat/outcome updates, AI Advisor UI, and one-command seeded `--demo` mode.
 - **Data, Edge & Ops (`infra/`, `scripts/`):**
-  - PostgreSQL 17 (source of truth), Apache Kafka 3.9 (KRaft), Redis 7.4 HA (read cache & Pub/Sub), Keycloak 26.1 (OIDC/JWT), Nginx 1.27 (TLS, caching, Active–Standby failover), and optional Prometheus + Grafana, orchestrated via [`scripts/unieee.sh`](./scripts/unieee.sh) (Podman/Docker Compose, no Kubernetes).
+  - PostgreSQL 17 (source of truth), Apache Kafka 3.9 (KRaft), Redis 7.4 HA (read cache & Pub/Sub), Keycloak 26.1 (OIDC/JWT), Nginx 1.27 (TLS, caching, internal `:8088` Cloudflare Tunnel real-IP extraction via `CF-Connecting-IP`, wall-clock-bounded Active–Standby failover probes), and optional Prometheus + Grafana, orchestrated via [`scripts/unieee.sh`](./scripts/unieee.sh) (Podman/Docker Compose, no Kubernetes).
 
 For architecture diagrams, module boundaries, and database schemas, see [System Architecture & Database Design](./guides/en/architecture.md).
 
@@ -42,6 +44,7 @@ For architecture diagrams, module boundaries, and database schemas, see [System 
 | :--- | :--- |
 | Core Monolith & AI | Java 25 (Virtual Threads), Spring Boot 4.1.3, Spring Modulith 2.1.2, Spring AI 2.0.3, JPA, Flyway, MapStruct |
 | Hot Path Services | Rust, Axum 0.8, Tokio, SQLx 0.8, `rdkafka` (`enrollment-engine`, `enrollment-writer`, `sse-gateway`) |
+| Web Frontend | React 19, TypeScript, Vite 6, React Router 7, Vitest |
 | Database & Pooling | PostgreSQL 17 (`CHECK` constraints + Event Sourcing), PgBouncer |
 | Cache & Pub/Sub | Redis 7.4 HA (1 Master + 2 Replicas + 3 Sentinels, AOF/RDB) |
 | Event Streaming | Apache Kafka 3.9 (KRaft) |
@@ -64,6 +67,7 @@ For architecture diagrams, module boundaries, and database schemas, see [System 
 See [Getting Started & Local Ops](./guides/en/getting-started.md) for custom PEM certs, ACME production certificates, and Cloudflare Named Tunnels.
 
 ```bash
+./scripts/unieee.sh up --demo                                        # Start core + frontend + hot-path with idempotent demo seed
 ./scripts/unieee.sh up --monitoring                                  # Start core + loopback Prometheus (:9090) & Grafana (:3000)
 ./scripts/unieee.sh prepare-registration --term 2026-FALL            # Export Policy Snapshot, start hot-path, warm Redis, verify checksum
 ./scripts/unieee.sh open-registration --term 2026-FALL --window <UUID> # Open wave (re-run with next window UUID for 24/7 transitions)
@@ -103,10 +107,11 @@ For full `curl` walkthroughs, AI Advisor setup, and Active–Standby failover dr
 
 ```text
 unieee/
+├── frontend/                # React 19 + TypeScript + Vite 6 portal v0.1.0
 ├── guides/                  # Bilingual public documentation (EN & VI)
 ├── services/
 │   ├── core-java/           # Spring Boot 4.1.3 Modular Monolith v1.2.0
-│   └── rust-enrollment/     # Rust Cargo Workspace v1.2.0 (crates/ + services/)
+│   └── rust-enrollment/     # Rust Cargo Workspace v1.2.2 (crates/ + services/)
 ├── infra/                   # Compose stacks, Nginx, Keycloak, PgBouncer, Redis HA, monitoring
 ├── scripts/                 # unieee.sh lifecycle CLI and helpers
 └── tests/
