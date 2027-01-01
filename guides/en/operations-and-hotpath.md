@@ -18,7 +18,7 @@ Before activating the Rust Hot Path cluster for a registration wave:
 2. Create and activate an `EnrollmentPolicy` for the term (`POST /api/v1/admin/policies/{policyId}/activate`).
 3. Create at least one `RegistrationWindow` (`POST /api/v1/admin/windows`) and record its UUID.
 4. Configure operator credentials in `.env` (or pass `--admin-token <JWT>`):
-   - `INTERNAL_OPS_TOKEN`: shared secret protecting `POST /internal/promote` and `GET /internal/preload-summary` via `x-internal-ops-token` (optional in local dev when unset, required in non-local deployments).
+   - `INTERNAL_OPS_TOKEN`: shared secret protecting `POST /internal/promote`, `POST /internal/demote`, and `GET /internal/preload-summary` via `x-internal-ops-token` (optional in local dev when unset, required in non-local deployments).
    - `UNIEEE_OPS_ADMIN_USER` / `UNIEEE_OPS_ADMIN_PASSWORD`: admin credentials used by the CLI when `--admin-token` is omitted.
 
 ---
@@ -193,9 +193,9 @@ The `ai_advisor` module (`POST /api/v1/ai/advisor/chat`) operates in two modes c
 ## 4. High Availability, Active–Standby Failover & Recovery
 
 - **Reverse Proxy Read/Write Split & Active–Standby Failover ([20-enrollment-healthcheck.sh](../../infra/reverse-proxy/20-enrollment-healthcheck.sh)):**
-  - Polls `http://<primary>:8081/readyz` and `http://<secondary>:8081/readyz` every `1s` and writes both `$enrollment_primary` and `$enrollment_read_upstream` in `/tmp/enrollment-primary.conf` before executing `nginx -s reload`.
+  - Polls `http://<primary>:8081/readyz` and `http://<secondary>:8081/readyz` every `1s` (shortening the re-confirm sleep to `0.5s` after the first failure while a healthy standby is available), wrapping every `wget` call with BusyBox `timeout -s KILL` (`1s` for `/readyz` probes, `3s` for `/internal/promote`, `2s` for `/internal/demote`) so Docker/Podman DNS resolution (`getaddrinfo`) on a stopped container never stalls failover beyond wall-clock bounds.
   - **Healthy Steady State:** Writes (`POST/DELETE`) go to `$enrollment_primary` (`ACTIVE`), while RAM reads (`GET /api/v1/enrollments/seats`, `GET /api/v1/enrollments/me`, `GET /api/v1/enrollments/status/{eventId}`) are offloaded to `$enrollment_read_upstream` (`STANDBY`). Both nodes stay synchronized via Kafka `unieee.enrollment.outcomes` and `unieee.enrollment.deltas`.
-  - **Degraded / Failover State:** After **2 consecutive failures** on the active primary, Nginx promotes the healthy standby via `POST /internal/promote` (incrementing the fencing `epoch`) and routes both `$enrollment_primary` and `$enrollment_read_upstream` to the surviving `ACTIVE` node (also avoiding `SYNCING` nodes returning `/readyz = 503`). `GET /api/v1/enrollments/seats` uses Nginx `seats_cache` (`1s` TTL, `proxy_cache_lock on`) to shield the surviving node.
+  - **Degraded / Failover & Anti-Split-Brain Epoch Fencing:** After **2 consecutive failures** on the active primary, Nginx promotes the healthy standby via `POST /internal/promote` (incrementing the fencing `epoch` after 2-phase standby Kafka catch-up), asynchronously calls `POST /internal/demote` on the old primary, and routes both `$enrollment_primary` and `$enrollment_read_upstream` to the surviving `ACTIVE` node (avoiding `SYNCING` nodes returning `/readyz = 503`). If dual-`ACTIVE` is ever detected during handover/recovery, Nginx keeps the higher-`epoch` node as primary, demotes the lower-`epoch` node via `POST /internal/demote`, and reloads immediately; `enrollment-writer` also enforces Kafka-order epoch fencing. `GET /api/v1/enrollments/seats` uses Nginx `seats_cache` (`1s` TTL, `proxy_cache_lock on`) to shield the surviving node.
   - **No Auto-Failback:** Once promoted, Nginx keeps write ownership on the surviving `ACTIVE` node even after the failed node recovers; as soon as the recovered node passes `/readyz` as `STANDBY`, Nginx restores `$enrollment_read_upstream` to it.
 - **Zero-PG Snapshot Recovery & Standby Rejoin:**
   - Engines write atomic local disk snapshots (`SNAPSHOT_DIR=/var/lib/unieee/snapshots` with SHA-256 checksum and `checkpoint_seq`) after preload.
